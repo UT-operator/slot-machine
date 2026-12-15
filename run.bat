@@ -1,13 +1,30 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
-python --version >nul 2>&1
-if errorlevel 1 (
-    echo Python이 없습니다. https://www.python.org/downloads/ 에서 설치하고
-    echo 설치 첫 화면의 "Add python.exe to PATH"를 체크한 뒤 다시 실행하세요.
-    pause
-    exit /b 1
-)
-python -c "import pygame, serial" >nul 2>&1 || python -m pip install -r requirements.txt
-python main.py
+
+rem python or the py launcher, whichever exists
+set PY=python
+%PY% --version >nul 2>&1 || set PY=py
+%PY% --version >nul 2>&1 || goto nopython
+
+%PY% -c "import pygame, serial" >nul 2>&1 && goto run
+echo Installing pygame and pyserial (first time only)...
+%PY% -m pip install -r requirements.txt
+if errorlevel 1 goto failed
+
+:run
+%PY% main.py
 if errorlevel 1 pause
+exit /b
+
+:nopython
+echo Python was not found.
+echo Install it from https://www.python.org/downloads/
+echo and check "Add python.exe to PATH" on the first screen of the installer.
+pause
+exit /b 1
+
+:failed
+echo Could not install pygame. Check the internet connection.
+echo If Python is very new, install Python 3.12 instead.
+pause
+exit /b 1
