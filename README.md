@@ -17,6 +17,20 @@ python main.py
 
 기록(`records/`)과 설정(`options.json`)은 깃허브에 올라가지 않습니다. 목표 코인이나 확률을 바꿔 썼다면 다른 컴퓨터에서 F2로 다시 맞추거나, 쓰던 컴퓨터의 `options.json`을 같은 폴더에 복사하세요.
 
+### 브라우저로 켜기 (설치 없이)
+`slot-machine.html` 파일 하나만 있으면 됩니다. 더블클릭하면 브라우저에서 바로 시작하고, 파이썬도 인터넷도 필요 없습니다. 규칙, 확률, 화면, 설정 화면(F2)은 파이썬 버전과 같습니다.
+
+- **크롬이나 엣지**로 여세요. 기본 브라우저가 다르면 파일을 오른쪽 클릭 → 연결 프로그램에서 고릅니다. 전체화면은 F11입니다.
+- **기록과 설정은 그 컴퓨터의 브라우저 안에** 저장됩니다 (파이썬 버전의 `records/`, `options.json`과는 따로). 시크릿 창에서 열거나 브라우저의 인터넷 사용 기록(쿠키 및 사이트 데이터)을 지우면 사라집니다.
+- 하루가 끝나면 **Ctrl+S**(또는 F2 → 4장 "레버와 기록")로 기록을 CSV 파일로 받아 두세요. 모든 날짜의 기록이 엑셀로 열리는 파일 하나로 받아집니다.
+- 브라우저가 먼저 가져가는 키가 있어 **F1 대신 F4**(오늘 기록), **F12 대신 F9**(즉시 초기화)도 됩니다. 끝낼 때는 창을 닫으면 됩니다.
+- 실물 레버는 크롬, 엣지에서 F2 → 4장 → "실물 레버 연결하기"로 아두이노를 고르면 연결됩니다. 페이지를 다시 열 때마다 한 번씩 골라야 할 수 있습니다. **진짜 아두이노로는 아직 시험하지 못했으니** 레버를 쓸 때는 파이썬 버전을 권합니다.
+- `config/settings.py`, `config/texts.py`, `assets/images/`, `assets/sounds/`를 고쳤다면 아래 명령으로 `slot-machine.html`을 다시 만드세요. F2에서 바꾸는 값은 다시 만들 필요가 없습니다.
+
+```powershell
+python -m tools.build_web
+```
+
 ## 규칙
 1. 시작할 때 **10, 30, 50코인 중 걸 금액**을 고릅니다 (엔터나 좌우 키, 마우스).
 2. 한 번 돌릴 때마다 **계속할지 멈출지** 고릅니다. 모양이 맞으면 코인이 배수로 늘고, 꽝이면 그대로입니다.
@@ -122,13 +136,13 @@ python main.py
 python -m tools.simulate
 ```
 
-- 규칙 테스트:
+- 규칙 테스트 (Node.js가 있으면 브라우저 버전이 파이썬 버전과 똑같이 움직이는지도 함께 확인합니다):
 
 ```powershell
 python -m unittest
 ```
 
-- 효과음은 `assets/sounds/`에 `spin`, `reel_stop`, `win`, `jackpot`, `six`, `cashout` 이름으로 넣으면 재생됩니다 (wav, ogg, mp3). 없으면 소리 없이 진행합니다.
+- 효과음은 `assets/sounds/`에 `spin`, `reel_stop`, `win`, `jackpot`, `six`, `cashout` 이름으로 넣으면 재생됩니다 (wav, ogg, mp3). 없으면 소리 없이 진행합니다. 브라우저 버전에는 `python -m tools.build_web`으로 다시 만들 때 들어갑니다.
 
 - 그림은 `assets/images/`의 PNG입니다. 같은 크기의 그림으로 바꿔 넣으면 그대로 적용됩니다. 코드로 다시 그리려면 아래처럼 실행합니다 (직접 바꾼 그림은 덮어씁니다).
 
@@ -140,12 +154,14 @@ python -m tools.make_art
 ## 폴더
 ```
 main.py       실행
+slot-machine.html  브라우저 버전 (tools/build_web.py가 web/template.html로 만든 한 파일)
 config/       설정
 core/         게임 규칙, 기록 (화면과 무관)
 controls/     입력 (키보드, 레버 연결)
 ui/           화면(draw.py), 릴 움직임(reels.py), 진행(app.py), 설정 저장(options.py)
 assets/       그림, 효과음
-tools/        평균 계산(simulate), 그림 만들기
+tools/        평균 계산(simulate), 그림 만들기, 브라우저 버전 만들기(build_web)
+web/          브라우저 버전의 원본 (template.html)
 tests/        테스트
 firmware/     레버용 아두이노 코드 (slot_lever_us는 초음파 버전, reference는 예전 스위치 버전)
 ```

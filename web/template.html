@@ -1,0 +1,3113 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>슬롯머신</title>
+<!--
+  부스용 슬롯머신 (브라우저 버전)
+  이 파일 하나만 있으면 인터넷 없이 더블클릭으로 실행됩니다. 크롬이나 엣지를 권장합니다.
+
+  이 파일은 python -m tools.build_web 이 web/template.html, config/, assets/images/, assets/sounds/ 로 만듭니다.
+  화면 글자나 설정 숫자, 그림, 효과음을 바꾸려면 그 파일을 고친 뒤 다시 만드세요.
+  규칙과 화면은 파이썬 버전(core/, ui/)을 그대로 옮긴 것이라, 규칙을 고치면 양쪽을 같이 고쳐야 합니다.
+-->
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none;
+           user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+  #notice { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+            color: #e8c48c; font: 16px Gulim, "Malgun Gothic", sans-serif; text-align: center;
+            white-space: pre-line; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="screen" tabindex="0"></canvas>
+<div id="notice">불러오는 중...</div>
+
+<script id="settings">
+// config/settings.py 와 config/texts.py 에서 옮겨 온 값 (python -m tools.build_web 이 채움)
+const CFG = /*@SETTINGS@*/null;
+const TEXTS = /*@TEXTS@*/null;
+</script>
+
+<script id="game">
+"use strict";
+
+// ================================================================ 브라우저 버전에만 있는 글자
+const WEB = {
+  MENU_TITLE_TOOLS: "레버와 기록",
+  MENU_LEVER: "실물 레버 (USB)",
+  MENU_SAVE: "기록을 파일로 저장 (Ctrl+S)",
+  LEVER_STATE: { none: "연결하기", connected: "연결됨", lost: "끊김, 다시 꽂기", jam: "걸림" },
+  LEVER_UNSUPPORTED: "크롬, 엣지에서만 가능",
+  LEVER_SILENT: "레버가 대답하지 않습니다. 다른 포트를 골라 보세요",
+  LEVER_OK: "레버가 연결되었습니다",
+  SAVE_VALUE: "내려받기",
+  SAVED: "기록 파일을 내려받았습니다 ({판수}판)",
+  NOTHING_TO_SAVE: "아직 저장할 기록이 없습니다",
+  STATS_SAVE: "Ctrl+S 기록 저장",
+  SAVE_FAILED: "기록을 저장하지 못했습니다 (#{번호}, {코인}코인)",
+  STORAGE_BLOCKED: "이 브라우저는 기록을 남기지 못합니다. 크롬이나 엣지로 여세요",
+  CSV_DATE: "날짜",
+  CSV_NAME: "슬롯머신 기록 {날짜}.csv",
+  LOAD_FAILED: "게임을 시작하지 못했습니다.\n크롬이나 엣지로 열어 보세요.\n\n{오류}",
+};
+
+// ================================================================ 작은 도구
+const sum = list => list.reduce((a, b) => a + b, 0);       // 차례로 더하기 (파이썬 itertools.accumulate)
+/** 파이썬 3.12의 sum(): 실수는 오차를 보정하며 더한다 (Neumaier) */
+function pySum(list) {
+  if (!list.length) return 0;
+  let total = list[0], fix = 0;
+  for (const x of list.slice(1)) {
+    const t = total + x;
+    fix += Math.abs(total) >= Math.abs(x) ? (total - t) + x : (x - t) + total;
+    total = t;
+  }
+  return fix && Number.isFinite(fix) ? total + fix : total;
+}
+const prod = list => list.reduce((a, b) => a * b, 1);
+const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
+const pyMod = (a, b) => ((a % b) + b) % b;              // 파이썬 % (음수도 양수로)
+const range = (start, stop) => Array.from({ length: Math.max(0, stop - start) }, (_, i) => start + i);
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/** 파이썬 round(): 딱 절반이면 짝수 쪽으로 */
+function pyRound(value) {
+  const floor = Math.floor(value);
+  const diff = value - floor;
+  if (diff > 0.5) return floor + 1;
+  if (diff < 0.5) return floor;
+  return floor % 2 === 0 ? floor : floor + 1;
+}
+/** 파이썬 round(값, 자리): 이진수 값을 그대로 보고, 딱 절반이면 짝수 쪽으로 */
+function pyRoundTo(value, digits = 0) {
+  if (!Number.isFinite(value) || value === 0) return value;
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, Math.abs(value));
+  const bits = view.getBigUint64(0);
+  const exponent = Number(bits >> 52n);
+  let mantissa = bits & ((1n << 52n) - 1n);
+  if (exponent) mantissa |= 1n << 52n;
+  const power = (exponent || 1) - 1075;              // |값| = mantissa x 2^power
+  if (power >= 0) return value;                       // 이미 정수
+  const scale = 10n ** BigInt(digits), whole = 1n << BigInt(-power);
+  let q = mantissa * scale / whole;
+  const rest = mantissa * scale % whole;
+  if (2n * rest > whole || (2n * rest === whole && q % 2n === 1n)) q += 1n;
+  const result = Number(q) / Number(scale);
+  return value < 0 ? -result : result;
+}
+/** 파이썬 f"{값:.자리f}" */
+const pyFixed = (value, digits) => pyRoundTo(value, digits).toFixed(digits);
+/** 파이썬 round(값, 4). 애매하게 절반에 가까울 때만 정확한 방법으로 (자주 불려서) */
+function round4(value) {
+  const scaled = value * 1e4;
+  return Math.abs(scaled - Math.floor(scaled) - 0.5) < 1e-6 ? pyRoundTo(value, 4) : Math.round(scaled) / 1e4;
+}
+/** 파이썬 f"{값:g}": 유효숫자 6자리, 쓸데없는 0은 뺀다 */
+function g(value) {
+  if (!Number.isFinite(value)) return Number.isNaN(value) ? "nan" : value > 0 ? "inf" : "-inf";
+  if (value === 0) return Object.is(value, -0) ? "-0" : "0";
+  const strip = text => (text.includes(".") ? text.replace(/0+$/, "").replace(/\.$/, "") : text);
+  const size = Math.abs(value);
+  let e = Math.floor(Math.log10(size));
+  if (size >= 10 ** (e + 1)) e += 1;
+  else if (size < 10 ** e) e -= 1;
+  if (e >= -4 && e < 6) {
+    const rounded = pyRoundTo(value, 5 - e);
+    if (Math.abs(rounded) < 1e6) return strip(rounded.toFixed(5 - e));
+  }
+  const [mantissa, exponent] = value.toExponential(5).split("e");      // 아주 크거나 작은 수 (쓰지 않음)
+  const n = Number(exponent);
+  return `${strip(mantissa)}e${n < 0 ? "-" : "+"}${String(Math.abs(n)).padStart(2, "0")}`;
+}
+/** 파이썬 f"{값:.0%}" */
+const pct = value => `${pyFixed(value * 100, 0)}%`;
+/** pygame Rect 의 자리 반올림: 딱 절반이면 0에서 먼 쪽 */
+const pgRound = value => (value < 0 ? -Math.round(-value) : Math.round(value));
+
+/** 파이썬 서식 한 칸 ("05d", ">8", ".1f", ",", "+.0%" 같은 것). 모르는 서식이면 오류 */
+function formatValue(value, spec) {
+  const m = /^(?:([\s\S])?([<>=^]))?([+\- ])?(0)?(\d+)?([,_])?(?:\.(\d+))?([sdf%F])?$/.exec(spec);
+  if (!m) throw new Error(`서식 ${spec}`);
+  let [, padWith, align, sign, zero, width, group, precision, type] = m;
+  let text, negative = false;
+  if (typeof value === "string") {
+    if ((type && type !== "s") || sign || group) throw new Error("글자에 숫자 서식");
+    text = precision === undefined ? value : value.slice(0, Number(precision));
+  } else {
+    if (type === "s") throw new Error("숫자에 글자 서식");
+    negative = value < 0 || Object.is(value, -0);
+    const size = Math.abs(value);
+    if (type === "d") {
+      if (!Number.isInteger(value) || precision !== undefined) throw new Error("d 서식");
+      text = String(size);
+    } else if (type === "f" || type === "F" || type === "%") {
+      text = pyFixed(type === "%" ? size * 100 : size, precision === undefined ? 6 : Number(precision));
+    } else if (precision !== undefined) {
+      throw new Error("자리 수만 있는 서식");
+    } else text = String(size);
+    if (group) {
+      const [whole, part] = text.split(".");
+      text = whole.replace(/\B(?=(\d{3})+(?!\d))/g, group) + (part === undefined ? "" : "." + part);
+    }
+    if (type === "%") text += "%";
+  }
+  const head = negative ? "-" : sign === "+" ? "+" : sign === " " ? " " : "";
+  if (zero && !align) [padWith, align] = ["0", "="];
+  padWith = padWith ?? " ";
+  align = align || (typeof value === "string" ? "<" : ">");
+  const gap = Math.max(0, Number(width || 0) - head.length - text.length);
+  const pad = n => padWith.repeat(n);
+  if (align === "<") return head + text + pad(gap);
+  if (align === ">") return pad(gap) + head + text;
+  if (align === "^") return pad(Math.floor(gap / 2)) + head + text + pad(gap - Math.floor(gap / 2));
+  return head + pad(gap) + text;                      // "=": 부호 뒤에 채움
+}
+
+/** 파이썬 str.format 의 이름 있는 자리만: {이름}, {이름:서식}, {{ }} */
+function pyFormat(text, values) {
+  let out = "";
+  for (let i = 0; i < text.length;) {
+    const ch = text[i];
+    if ((ch === "{" || ch === "}") && text[i + 1] === ch) {
+      out += ch;
+      i += 2;
+    } else if (ch === "}") {
+      throw new Error("짝 없는 }");
+    } else if (ch === "{") {
+      const end = text.indexOf("}", i + 1);
+      const field = end < 0 ? "{" : text.slice(i + 1, end);
+      if (field.includes("{")) throw new Error("짝 없는 {");
+      const [, name, conversion, spec = ""] = /^([^!:]*)(?:!([rsa]))?(?::([\s\S]*))?$/.exec(field) || [];
+      if (name === undefined || !Object.prototype.hasOwnProperty.call(values, name)) throw new Error(`없는 이름 ${name}`);
+      let value = values[name];
+      if (conversion) value = conversion !== "s" && typeof value === "string" ? `'${value}'` : String(value);
+      out += formatValue(value, spec);
+      i = end + 1;
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/** 중괄호 자리에 값을 넣는다. 잘못 고친 중괄호가 있어도 멈추지 않는다 (texts.fill) */
+function fill(text, values = {}) {
+  if (typeof text !== "string") return "";
+  try {
+    return pyFormat(text, values).trim();
+  } catch (error) {
+    return text;
+  }
+}
+
+/** 같은 씨앗이면 같은 수가 나오는 난수 (연출용). 씨앗이 없으면 Math.random */
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const TWO_53 = 9007199254740992;
+class Rng {
+  constructor(seed) {
+    // 파이썬 random() 처럼 53비트짜리 0~1 수 (27비트 + 26비트). Math.random 은 52비트라 그대로 쓰면
+    // 아래 randrange 에서 짝수만 나온다.
+    const raw = seed === undefined ? Math.random : mulberry32(Math.floor(seed));
+    this.next = () => (Math.floor(raw() * 134217728) * 67108864 + Math.floor(raw() * 67108864)) / TWO_53;
+  }
+  random() { return this.next(); }
+  uniform(a, b) { return a + (b - a) * this.next(); }
+  /** 0 이상 n 미만의 정수. 파이썬 random 이 random()으로 정수를 뽑는 방법 (_randbelow_without_getrandbits) */
+  randrange(n) {
+    const limit = (TWO_53 - (TWO_53 % n)) / TWO_53;
+    let r = this.next();
+    while (r >= limit) r = this.next();
+    return Math.floor(r * TWO_53) % n;
+  }
+  randint(a, b) { return a + this.randrange(b - a + 1); }
+  choice(list) { return list[this.randrange(list.length)]; }
+  /** 비중대로 번호 하나 (파이썬 random.choices 와 같은 방법) */
+  weighted(weights, total = sum(weights)) {
+    const x = this.next() * total;
+    let reach = 0;
+    for (let i = 0; i < weights.length - 1; i++) {
+      reach += weights[i];
+      if (x < reach) return i;
+    }
+    return weights.length - 1;
+  }
+  /** 0 ~ n-1 에서 겹치지 않게 k개 (파이썬 random.sample 과 같은 방법) */
+  sample(n, k) {
+    let setsize = 21;
+    if (k > 5) setsize += 4 ** Math.ceil(Math.log(k * 3) / Math.log(4));
+    const result = [];
+    if (n <= setsize) {
+      const pool = range(0, n);
+      for (let i = 0; i < k; i++) {
+        const j = this.randrange(n - i);
+        result.push(pool[j]);
+        pool[j] = pool[n - i - 1];
+      }
+    } else {
+      const selected = new Set();
+      for (let i = 0; i < k; i++) {
+        let j = this.randrange(n);
+        while (selected.has(j)) j = this.randrange(n);
+        selected.add(j);
+        result.push(j);
+      }
+    }
+    return result;
+  }
+}
+
+// ================================================================ 슬롯 한 번 (core/machine.py)
+const ROWS = 3, COLS = 5;
+const SIX = -1;                          // 666이 나올 때만 쓰는 특별한 칸
+const SYMBOL_NAMES = CFG.SYMBOLS.map(symbol => symbol[0]);
+const WEIGHTS = CFG.SYMBOLS.map(symbol => symbol[1]);     // 설정 화면에서 바꾸면 안의 값이 바뀐다
+const cellKey = ([r, c]) => r * COLS + c;
+
+function buildShapes() {
+  const shapes = [];
+  for (const [length, kind] of [[3, "line3"], [4, "line4"], [5, "line5"]]) {
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS - length + 1; c++) shapes.push([kind, range(0, length).map(i => [r, c + i])]);
+    }
+  }
+  for (let c = 0; c < COLS; c++) shapes.push(["column", range(0, ROWS).map(r => [r, c])]);
+  for (let c = 0; c < COLS - 2; c++) {
+    shapes.push(["diagonal", range(0, 3).map(i => [i, c + i])]);
+    shapes.push(["diagonal", range(0, 3).map(i => [2 - i, c + i])]);
+  }
+  shapes.push(["zigzag", [[0, 0], [1, 1], [2, 2], [1, 3], [0, 4]]]);
+  shapes.push(["zigzag", [[2, 0], [1, 1], [0, 2], [1, 3], [2, 4]]]);
+  return shapes.map(([kind, cells]) => ({ kind, cells, keys: new Set(cells.map(cellKey)) }));
+}
+
+const SHAPES = buildShapes();
+const ALL_CELLS = range(0, ROWS).flatMap(r => range(0, COLS).map(c => [r, c]));
+
+/** 한 번 돌려서 동시에 맞은 줄 모두. 배수가 작은 것부터 놓인다 */
+class Win {
+  constructor(lines) { this.lines = lines; }
+  get multiplier() { return prod(this.lines.map(line => line.multiplier)); }
+  get cells() { return new Set(this.lines.flatMap(line => line.cells.map(cellKey))); }
+  get label() {
+    const names = this.lines.map(line => TEXTS.SHAPES[line.kind]);
+    if (names.length === 1) return names[0];
+    if (names.length === 2) return fill(TEXTS.COMBO_TWO, { 첫째: names[0], 둘째: names[1] });
+    return fill(TEXTS.COMBO_MANY, { 개수: names.length });
+  }
+  get isJackpot() { return this.lines[0].kind === "jackpot"; }
+}
+
+/** grid[행][열]에 그림 번호를 채운다. luck만큼의 칸은 같은 그림으로 맞춘다 */
+function rollGrid(rng, luck = 0) {
+  const total = sum(WEIGHTS);
+  const flat = range(0, ROWS * COLS).map(() => rng.weighted(WEIGHTS, total));
+  if (luck > 0) {
+    const lucky = rng.weighted(WEIGHTS, total);
+    for (const i of rng.sample(ROWS * COLS, Math.min(luck, ROWS * COLS))) flat[i] = lucky;
+  }
+  return range(0, ROWS).map(r => flat.slice(r * COLS, (r + 1) * COLS));
+}
+
+/** 가운데 줄에 666이 놓인 화면. 당첨처럼 보이는 모양은 섞이지 않게 한다 */
+function sixGrid(rng) {
+  let grid;
+  for (let tries = 0; tries < 100; tries++) {
+    grid = rollGrid(rng);
+    for (const c of [1, 2, 3]) grid[1][c] = SIX;
+    if (findWin(grid) === null) break;
+  }
+  return grid;
+}
+
+/** 동시에 맞은 줄을 모두 찾는다. 없으면 null. bonus는 배팅에 따라 줄마다 더해지는 배수 */
+function findWin(grid, bonus = 0) {
+  const first = grid[0][0];
+  if (first !== SIX && ALL_CELLS.every(([r, c]) => grid[r][c] === first)) {
+    return new Win([{ kind: "jackpot", symbol: first, multiplier: 0, cells: ALL_CELLS }]);
+  }
+  const matched = [];
+  for (const shape of SHAPES) {
+    const [r0, c0] = shape.cells[0];
+    const symbol = grid[r0][c0];
+    if (symbol !== SIX && shape.cells.every(([r, c]) => grid[r][c] === symbol)) matched.push({ ...shape, symbol });
+  }
+  const lines = [];
+  for (const line of matched) {
+    // 가로 5칸 속의 가로 3칸처럼 더 큰 모양에 들어 있는 줄은 세지 않는다
+    const inside = matched.some(other => other.keys.size > line.keys.size && [...line.keys].every(k => other.keys.has(k)));
+    if (inside) continue;
+    const double = SYMBOL_NAMES[line.symbol] === CFG.BONUS_SYMBOL ? CFG.BONUS_MULTIPLIER : 1;
+    lines.push({ kind: line.kind, symbol: line.symbol, cells: line.cells,
+                 multiplier: round4((CFG.MULTIPLIERS[line.kind] + bonus) * double) });
+  }
+  if (!lines.length) return null;
+  lines.sort((a, b) => a.multiplier - b.multiplier);       // 같은 배수는 찾은 순서대로 (파이썬 sorted와 같음)
+  return new Win(lines);
+}
+
+// ================================================================ 배팅 (core/bets.py)
+class Bet {
+  constructor(coins, risk, step, bonus) {
+    Object.assign(this, { coins, risk, step, bonus });
+    Object.freeze(this);
+  }
+  /** n번째 스핀에서 666이 나올 확률 */
+  riskFor(n) { return Math.min(CFG.RISK_MAX, this.risk + this.step * (n - 1)); }
+  riskTable() { return range(1, CFG.MAX_SPINS + 1).map(n => this.riskFor(n)); }
+  multiplier(kind) { return round4(CFG.MULTIPLIERS[kind] + this.bonus); }
+  with(changes) {
+    const v = { ...this, ...changes };
+    return new Bet(v.coins, v.risk, v.step, v.bonus);
+  }
+}
+
+const BETS = CFG.BETS.map(values => new Bet(...values));    // 설정 화면에서 확률을 바꾸면 안의 값이 바뀐다
+
+// ================================================================ 한 판 (core/game.py)
+const STOPPED = "멈춤", SIX_SIX_SIX = "666", REACHED_MAX = "최고 코인", SPIN_LIMIT = "횟수 끝";
+
+/** 배수를 곱하고 반올림한다. 예: 15 x 1.5 = 22.5 -> 23. top을 넘지 않는다 */
+function multiply(coins, multiplier, top) {
+  return Math.min(top, Math.floor(coins * multiplier + 0.5));
+}
+
+class Game {
+  constructor(rng = new Rng(), bet = BETS[0]) {
+    this.rng = rng;
+    this.bet = bet;
+    this.coins = bet.coins;
+    this.top = CFG.MAX_COINS;    // 하는 도중에 목표를 바꿔도 이 판은 시작할 때의 목표로 끝난다
+    this.spins = 0;
+    this.misses = 0;             // 연속 꽝 횟수
+    this.endReason = null;
+  }
+  get isOver() { return this.endReason !== null; }
+  get nextRisk() { return this.bet.riskFor(this.spins + 1); }
+
+  /** 레버를 한 번 당긴다 */
+  pull() {
+    if (this.isOver) throw new Error("이미 끝난 판입니다");
+    this.spins += 1;
+    const before = this.coins;
+    if (this.rng.random() < this.bet.riskFor(this.spins)) {
+      this.coins = 0;
+      this.endReason = SIX_SIX_SIX;
+      return { grid: sixGrid(this.rng), win: null, isSix: true, coinsBefore: before, coinsAfter: 0 };
+    }
+    const [grid, win] = this.roll();
+    if (win !== null) {
+      // 동시에 맞은 줄의 배수를 다 곱한 뒤 한 번만 반올림
+      this.coins = win.isJackpot ? this.top : multiply(before, win.multiplier, this.top);
+    }
+    if (this.coins >= this.top) this.endReason = REACHED_MAX;
+    else if (this.spins >= CFG.MAX_SPINS) this.endReason = SPIN_LIMIT;
+    return { grid, win, isSix: false, coinsBefore: before, coinsAfter: this.coins };
+  }
+
+  /** 666을 뺀 그림 뽑기. [그림, 당첨]을 돌려주고 연속 꽝 횟수를 센다 */
+  roll() {
+    const grid = rollGrid(this.rng, this._pickLuck());
+    const win = findWin(grid, this.bet.bonus);
+    this.misses = win ? 0 : this.misses + 1;
+    return [grid, win];
+  }
+
+  /** 코인을 지키고 끝낸다. 한 번은 돌린 뒤에만 가능 */
+  stop() {
+    if (this.isOver || this.spins === 0) throw new Error("지금은 멈출 수 없습니다");
+    this.endReason = STOPPED;
+  }
+
+  _pickLuck() {
+    if (this.rng.random() < CFG.JACKPOT_CHANCE) return ROWS * COLS;
+    if (this.misses >= CFG.PITY_AFTER_MISSES) return CFG.PITY_LUCK;
+    if (this.rng.random() < CFG.LUCKY_CHANCE) return this.rng.randint(CFG.LUCKY_RANGE[0], CFG.LUCKY_RANGE[1]);
+    return 0;
+  }
+}
+
+// ================================================================ 보상 등급 (core/rewards.py)
+const NO_TIER = TEXTS.NO_TIER;
+const rewards = {
+  /** 등급별 목표 코인을 바꾼다. 낮은 등급부터. 맨 위 목표에 도달하면 판이 끝난다 */
+  setGoals(goals) {
+    CFG.REWARD_TIERS = goals.map((need, i) => [need, CFG.REWARD_TIERS[i][1]]);
+    CFG.MAX_COINS = goals[goals.length - 1];
+  },
+  tierFor(coins) {
+    let name = NO_TIER;
+    for (const [need, tier] of CFG.REWARD_TIERS) if (coins >= need) name = tier;
+    return name;
+  },
+  /** [등급 이름, 남은 코인]. 이미 최고 등급이면 null */
+  nextTier(coins) {
+    for (const [need, tier] of CFG.REWARD_TIERS) if (coins < need) return [tier, need - coins];
+    return null;
+  },
+};
+
+// ================================================================ 확률과 평균 (core/odds.py)
+const MISS = "miss", COMBO = "combo", JACKPOT = "jackpot";
+
+function symbolOdds() {
+  const total = pySum(WEIGHTS);
+  return WEIGHTS.map(weight => weight / total);
+}
+
+/** 어떤 줄이 얼마나 자주 맞는지 직접 돌려서 센다. 화면이 끊기지 않게 조금씩 나눠서 한다 */
+class Estimate {
+  constructor(samples = 40000) {
+    this.samples = samples;
+    this.restart();
+  }
+  /** 그림 비율이나 행운이 바뀌면 처음부터 다시 센다 */
+  restart() {
+    this._game = new Game(new Rng(1));
+    this._counts = new Map();          // 맞은 줄 모양 -> { lines: [[종류, 7인지]], count }
+    this.total = 0;
+  }
+  get isReady() { return this.total >= this.samples; }
+
+  work(count = 1500) {
+    const n = Math.min(count, this.samples - this.total);
+    for (let i = 0; i < n; i++) {
+      const win = this._game.roll()[1];
+      const lines = win ? win.lines.map(line => [line.kind, SYMBOL_NAMES[line.symbol] === CFG.BONUS_SYMBOL]) : [];
+      const key = lines.map(([kind, double]) => kind + (double ? "*" : "")).join(",");
+      const entry = this._counts.get(key);
+      if (entry) entry.count += 1;
+      else this._counts.set(key, { lines, count: 1 });
+      this.total += 1;
+    }
+  }
+
+  /** 666이 아닐 때 한 번 돌려 각 모양이 나올 확률. 여러 모양이 동시에 나올 수 있어 다 더하면 100%를 넘는다 */
+  shapeOdds() {
+    const counts = {};
+    const add = (kind, n) => { counts[kind] = (counts[kind] || 0) + n; };
+    for (const { lines, count } of this._counts.values()) {
+      const kinds = new Set(lines.map(([kind]) => kind));
+      if (!kinds.size) kinds.add(MISS);
+      for (const kind of kinds) add(kind, count);
+      add(COMBO, lines.length > 1 ? count : 0);
+    }
+    const odds = {};
+    for (const kind of [...Object.keys(CFG.MULTIPLIERS), COMBO, MISS]) odds[kind] = (counts[kind] || 0) / Math.max(1, this.total);
+    odds[JACKPOT] = CFG.JACKPOT_CHANCE;      // 너무 드물어 세는 대신 설정값을 그대로 쓴다
+    return odds;
+  }
+
+  /** 666과 잭팟을 뺀 한 번의 평균 배수. 꽝은 x1, limit배를 넘는 당첨은 limit배로 센다 */
+  averageMultiplier(bonus, limit) {
+    let total = 0, value = 0;
+    for (const { lines, count } of this._counts.values()) {
+      if (lines.length && lines[0][0] === JACKPOT) continue;
+      total += count;
+      value += count * Math.min(limit, prod(lines.map(([kind, double]) =>
+        (CFG.MULTIPLIERS[kind] + bonus) * (double ? CFG.BONUS_MULTIPLIER : 1))));
+    }
+    return total ? value / total : 1;
+  }
+
+  /** 가장 알맞은 때 멈추는 손님이 평균 건 코인의 몇 배를 가져가는지 (어림값) */
+  bestReturn(bet) {
+    const limit = CFG.MAX_COINS / bet.coins, jackpot = CFG.JACKPOT_CHANCE;
+    const average = this.averageMultiplier(bet.bonus, limit);
+    let value = 1, best = 0;
+    for (const risk of bet.riskTable()) {
+      value = Math.min(limit, (1 - risk) * ((1 - jackpot) * average * value + jackpot * limit));
+      best = Math.max(best, value);
+    }
+    return best;
+  }
+}
+
+// ================================================================ 저장 (브라우저 localStorage)
+class Store {
+  constructor(backend) {
+    this.memory = new Map();             // 저장이 막혔을 때라도 이번 실행 동안은 기억한다
+    this.backend = null;
+    try {
+      if (backend) {
+        backend.setItem("slot-machine/check", "1");
+        backend.removeItem("slot-machine/check");
+        this.backend = backend;
+      }
+    } catch (error) { /* 저장 불가 */ }
+  }
+  get ok() { return this.backend !== null; }
+  get(key) {
+    let text = this.memory.get(key);
+    if (text === undefined && this.backend) {
+      try { text = this.backend.getItem(key); } catch (error) { text = null; }
+    }
+    if (text === undefined || text === null) return null;
+    try { return JSON.parse(text); } catch (error) { return null; }
+  }
+  set(key, value) {
+    const text = JSON.stringify(value);
+    if (this.backend) {
+      try {
+        this.backend.setItem(key, text);
+        this.memory.delete(key);
+        return true;
+      } catch (error) { /* 가득 찼거나 막힘 */ }
+    }
+    this.memory.set(key, text);
+    return false;
+  }
+}
+
+// ================================================================ 게임 안 설정 F2 (ui/options.py)
+const OFF = "끔", ON = "켬", AUTO = "자동";
+const OPTIONS_KEY = "slot-machine/options";
+
+function pickRow(key, label, choices) {
+  return { key, label, choices, default: choices[0], show: String, isNumber: false };
+}
+
+function numberRow(key, label, choices, value, show = String) {
+  // settings.py에 목록에 없는 값을 적어도 고를 수 있게 넣어준다
+  const all = [...new Set([...choices, value])].sort((a, b) => a - b);
+  return { key, label, choices: all, default: value, show, isNumber: true };
+}
+
+const percentText = value => `${g(value * 100)}%`;
+const symbolText = i => weight => `${g(weight)} (${pyFixed(WEIGHTS[i] / pySum(WEIGHTS) * 100, 1)}%)`;
+
+// 목표 코인. 높은 등급부터 보여준다. 저장 이름은 goal_0(맨 아래 등급)부터
+const DEFAULT_GOALS = CFG.REWARD_TIERS.map(([need]) => need);
+const TOP_LEAST = 2 * Math.max(...BETS.map(bet => bet.coins));     // 맨 위 목표는 가장 큰 배팅의 두 배 이상
+const GOALS = CFG.REWARD_TIERS.map(([need, name], i) =>
+  numberRow(`goal_${i}`, fill(TEXTS.MENU_GOAL, { 등급: name }), [...range(2, 20).map(n => n * 10), ...range(4, 20).map(n => n * 50), 999], need));
+
+const LOOKS = [
+  pickRow("title", "제목", TEXTS.TITLES.length ? [...TEXTS.TITLES] : [""]),
+  pickRow("tone", "말투", Object.keys(TEXTS.TONES)),
+  pickRow("controls", "조작 안내", [AUTO, ...Object.keys(TEXTS.CONTROLS)]),
+  pickRow("big_text", "글자 크고 또렷하게", [OFF, ON]),
+  pickRow("bright", "전체를 밝게", [OFF, ON]),
+  pickRow("scary", "더 무섭게", [OFF, ON]),
+  pickRow("flashy", "당첨을 더 화려하게", [OFF, ON]),
+];
+const RISKS = BETS.flatMap((bet, i) => [
+  numberRow(`risk_${i}`, fill(TEXTS.MENU_RISK, { 배팅: bet.coins }), range(0, 91).map(n => n / 100), bet.risk, percentText),
+  numberRow(`step_${i}`, fill(TEXTS.MENU_STEP, { 배팅: bet.coins }), range(0, 31).map(n => n / 100), bet.step,
+            value => "+" + percentText(value)),
+  numberRow(`bonus_${i}`, fill(TEXTS.MENU_BONUS, { 배팅: bet.coins }), range(0, 31).map(n => n / 10), bet.bonus,
+            value => "+" + g(value)),
+]);
+const PICTURES = [
+  ...CFG.SYMBOLS.map(([name, weight], i) =>
+    numberRow(`weight_${i}`, fill(TEXTS.MENU_SYMBOL, { 그림: name }), range(1, 31).map(n => n / 10), weight, symbolText(i))),
+  numberRow("luck", TEXTS.MENU_LUCK, range(0, 51).map(n => n / 100), CFG.LUCKY_CHANCE, percentText),
+  numberRow("jackpot", TEXTS.MENU_JACKPOT, [0, 0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05],
+            CFG.JACKPOT_CHANCE, percentText),
+];
+// 값이 아니라 누르면 일을 하는 줄 (브라우저 버전에만 있음)
+const TOOLS = [
+  { key: "lever", label: WEB.MENU_LEVER, action: "lever" },
+  { key: "save", label: WEB.MENU_SAVE, action: "save" },
+];
+const PAGES = [
+  { title: TEXTS.MENU_TITLE, rows: [...LOOKS, ...[...GOALS].reverse()], reset: true, returns: false },
+  { title: TEXTS.MENU_TITLE_RISK, rows: RISKS, reset: true, returns: true },
+  { title: TEXTS.MENU_TITLE_PICTURES, rows: PICTURES, reset: true, returns: true },
+  { title: WEB.MENU_TITLE_TOOLS, rows: TOOLS, reset: false, returns: false },
+];
+const OPTION_ROWS = Object.fromEntries(PAGES.flatMap(page => page.rows).filter(row => !row.action).map(row => [row.key, row]));
+
+class Options {
+  constructor(store) {
+    this.store = store;
+    this.values = Options.defaults();
+    this._load();
+    this.apply();
+  }
+  static defaults() {
+    return Object.fromEntries(Object.values(OPTION_ROWS).map(row => [row.key, row.default]));
+  }
+  get(key) { return this.values[key]; }
+  isOn(key) { return this.values[key] === ON; }
+  shown(key) { return OPTION_ROWS[key].show(this.values[key]); }
+  /** 등급별 목표 코인. 낮은 등급부터 */
+  get goals() { return GOALS.map(row => this.values[row.key]); }
+  /** 당첨이 얼마나 자주 나오는지를 정하는 값들 */
+  get mix() { return [...CFG.SYMBOLS.map((_, i) => this.values[`weight_${i}`]), this.values.luck]; }
+
+  /** 고른 말투의 글자. lever는 실물 레버가 연결돼 있는지 */
+  word(name, lever = false, values = {}) {
+    const first = Object.values(TEXTS.TONES)[0];
+    const tone = TEXTS.TONES[this.values.tone] || first;
+    const text = name in tone ? tone[name] : (first[name] ?? "");
+    return fill(text, { 조작: this.control("조작", lever), ...values });
+  }
+  /** 조작 안내에 쓰는 말 (조작, 당기기, 멈추기) */
+  control(name, lever = false) {
+    let chosen = this.values.controls;
+    if (chosen === AUTO) chosen = lever ? "레버" : "키보드";
+    return (TEXTS.CONTROLS[chosen] || {})[name] ?? "";
+  }
+  /** 목표 코인과 확률을 게임 규칙에 넣는다. 이미 시작한 판의 666 확률과 목표는 바뀌지 않는다 */
+  apply() {
+    rewards.setGoals(this.goals);
+    BETS.forEach((bet, i) => {
+      BETS[i] = bet.with({ risk: this.values[`risk_${i}`], step: this.values[`step_${i}`], bonus: this.values[`bonus_${i}`] });
+    });
+    CFG.SYMBOLS.forEach((_, i) => { WEIGHTS[i] = this.values[`weight_${i}`]; });
+    CFG.LUCKY_CHANCE = this.values.luck;
+    CFG.JACKPOT_CHANCE = this.values.jackpot;
+  }
+  /** 설정을 다음(+1) 또는 이전(-1) 값으로 */
+  step(key, amount) {
+    const row = OPTION_ROWS[key];
+    const choices = GOALS.includes(row) ? this._goalChoices(key) : row.choices;
+    if (!choices.length) return;
+    let i = choices.indexOf(this.values[key]);
+    if (i < 0) {                             // 목록에 없는 값이면 가장 가까운 값부터
+      const above = choices.findIndex(c => c > this.values[key]);
+      i = (above < 0 ? choices.length : above) - (amount > 0 ? 1 : 0);
+    }
+    i += amount;
+    this.values[key] = choices[row.isNumber ? clamp(i, 0, choices.length - 1) : pyMod(i, choices.length)];
+    this.apply();
+    this._save();
+  }
+  /** 한 장을 처음 값으로 */
+  reset(page) {
+    for (const row of PAGES[page].rows) if (!row.action) this.values[row.key] = row.default;
+    this.apply();
+    this._save();
+  }
+  /** 위아래 등급의 목표를 넘어가지 않는 값만 */
+  _goalChoices(key) {
+    const goals = this.goals, i = Number(key.slice(5));
+    let low = i ? goals[i - 1] : 0;
+    if (i + 1 === goals.length) low = Math.max(low, TOP_LEAST - 1);
+    const high = i + 1 < goals.length ? goals[i + 1] : 1000;
+    return OPTION_ROWS[key].choices.filter(c => low < c && c < high);
+  }
+  _load() {
+    const saved = this.store.get(OPTIONS_KEY);
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return;      // 없거나 깨졌으면 기본값으로
+    for (const [key, row] of Object.entries(OPTION_ROWS)) {
+      if (row.choices.includes(saved[key])) this.values[key] = saved[key];       // 지워진 제목이나 말투는 기본값으로
+    }
+    const goals = this.goals;
+    const ordered = goals.every((need, i) => i === 0 || goals[i - 1] < need);
+    if (!ordered || goals[goals.length - 1] < TOP_LEAST) {                        // 손으로 고치다 순서가 꼬였으면
+      for (const row of GOALS) this.values[row.key] = row.default;
+    }
+  }
+  _save() { this.store.set(OPTIONS_KEY, this.values); }
+}
+
+// ================================================================ 기록 (core/records.py)
+const RECORDS_KEY = "slot-machine/records";
+const FIELDS = ["번호", "시각", "코인", "등급", "돌린 횟수", "끝난 이유", "배팅"];
+const RESET = "운영자 초기화";
+const two = n => String(n).padStart(2, "0");
+const dayOf = date => `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
+const clockOf = date => `${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
+
+/** 날짜별 기록. 브라우저 안에 저장하고, 엑셀로 열 수 있는 CSV로 내려받는다 */
+class RecordBook {
+  constructor(store, now = () => new Date()) {
+    this.store = store;
+    this.now = now;
+    this.warning = store.ok ? null : WEB.STORAGE_BLOCKED;
+    this._day = null;
+    this.today = [];
+    this._rollDay();
+  }
+  add(coins, spins, reason, bet) {
+    this._rollDay();
+    this.today = this._load(this._day);          // 다른 창에서 적은 기록과 섞이지 않게 다시 읽는다
+    const tier = reason === RESET ? NO_TIER : rewards.tierFor(coins);
+    const number = Math.max(0, ...this.today.map(r => r.number)) + 1;
+    const record = { number, time: clockOf(this.now()), coins, tier, spins, reason, bet };
+    this.today.push(record);
+    const all = this._all();
+    all[this._day] = this.today;
+    if (this.store.set(RECORDS_KEY, all)) this.warning = null;
+    else this.warning = fill(WEB.SAVE_FAILED, { 번호: number, 코인: coins });
+    return record;
+  }
+  /** 오늘의 { played, tiers, best }. 초기화된 판은 뺀다 */
+  stats() {
+    this._rollDay();
+    const played = this.today.filter(r => r.reason !== RESET);
+    const tiers = {};
+    for (const r of played) tiers[r.tier] = (tiers[r.tier] || 0) + 1;
+    return { played: played.length, tiers, best: Math.max(0, ...played.map(r => r.coins)) };
+  }
+  /** 오늘 [받은 칩, 돌려준 칩]. 초기화된 판은 뺀다 */
+  chips() {
+    this._rollDay();
+    const played = this.today.filter(r => r.reason !== RESET);
+    return [sum(played.map(r => r.bet)), sum(played.map(r => r.coins))];
+  }
+  /** 모든 날짜의 기록을 CSV 글자로. 없으면 null */
+  csv() {
+    const all = this._all();
+    const days = Object.keys(all).sort();
+    const rows = days.flatMap(day => this._load(day).map(r =>
+      [day, r.number, r.time, r.coins, r.tier, r.spins, r.reason, r.bet]));
+    if (!rows.length) return null;
+    const cell = value => /[",\n\r]/.test(String(value)) ? `"${String(value).replace(/"/g, '""')}"` : String(value);
+    return { text: "\ufeff" + [[WEB.CSV_DATE, ...FIELDS], ...rows].map(row => row.map(cell).join(",")).join("\r\n") + "\r\n",
+             count: rows.length };
+  }
+  _rollDay() {
+    const day = dayOf(this.now());
+    if (day !== this._day) {
+      this._day = day;
+      this.today = this._load(day);
+    }
+  }
+  _all() {
+    const all = this.store.get(RECORDS_KEY);
+    return all && typeof all === "object" && !Array.isArray(all) ? all : {};
+  }
+  _load(day) {
+    const list = this._all()[day];
+    if (!Array.isArray(list)) return [];
+    const whole = value => Number.isInteger(value);
+    return list.filter(r => r && whole(r.number) && whole(r.coins) && whole(r.spins) && whole(r.bet))
+      .map(r => ({ number: r.number, time: String(r.time), coins: r.coins, tier: String(r.tier), spins: r.spins,
+                   reason: String(r.reason), bet: r.bet }))
+      .sort((a, b) => a.number - b.number);
+  }
+}
+
+// ================================================================ 실물 레버 (controls/lever.py, 웹 시리얼)
+const LEVER_NONE = "none", LEVER_CONNECTED = "connected", LEVER_LOST = "lost", LEVER_JAM = "jam";
+const ARDUINO_USB = [0x2341, 0x2A03, 0x1A86, 0x10C4, 0x0403];    // 아두이노와 호환 보드에 쓰이는 USB 칩
+const HELLO_TIMEOUT = 6000;              // 우노는 연결하면 재부팅하므로 넉넉히 기다린다 (ms)
+const KNOWN = ["READY", "PULL", "LOCKED", "JAM", "POS:"];
+
+/** 크롬과 엣지의 웹 시리얼로 아두이노 레버와 이야기한다. 없거나 끊겨도 게임은 키보드로 계속된다 */
+class WebLever {
+  constructor(serial) {
+    this.serial = serial || null;
+    this.status = LEVER_NONE;
+    this.position = null;                // 0(위) ~ 1(아래). 모르면 null
+    this._pulls = 0;
+    this._port = null;                   // 지금 이야기하는 포트
+    this._writer = null;
+    this._trying = new Set();
+  }
+  get supported() { return this.serial !== null; }
+  get connected() { return this.status === LEVER_CONNECTED || this.status === LEVER_JAM; }
+
+  /** 지난번 이후 레버가 당겨졌는지 */
+  poll() {
+    const pulled = this._pulls > 0;
+    this._pulls = 0;
+    return pulled;
+  }
+  /** 스핀이 끝났으니 레버를 풀어 달라고 알린다 */
+  unlock() { this._send("U\n"); }
+
+  /** 예전에 허락한 레버가 꽂혀 있으면 바로 연결하고, 다시 꽂으면 다시 연결한다 */
+  async start() {
+    if (!this.serial) return;
+    this.serial.addEventListener("connect", event => { this._try(event.target); });
+    try {
+      for (const port of await this.serial.getPorts()) {
+        if (await this._try(port)) break;
+      }
+    } catch (error) { /* 허락이 없으면 F2에서 고른다 */ }
+  }
+  /** 연결할 포트를 고르는 창을 띄운다. 키를 누르거나 클릭한 순간에만 부를 수 있다 */
+  async choose() {
+    if (!this.serial || this.connected) return this.connected;
+    let port;
+    try {
+      port = await this.serial.requestPort({ filters: ARDUINO_USB.map(id => ({ usbVendorId: id })) });
+    } catch (error) {
+      return null;                       // 창을 닫았다
+    }
+    return this._try(port);
+  }
+  /** 포트 하나를 열어 레버인지 확인하고, 끊길 때까지 읽는다. 레버였으면 true */
+  _try(port) {
+    if (this._port || this._trying.has(port)) return Promise.resolve(false);
+    this._trying.add(port);
+    return new Promise(resolve => {
+      this._session(port, resolve).finally(() => {
+        this._trying.delete(port);
+        resolve(false);
+      });
+    });
+  }
+  async _session(port, greet) {
+    try {
+      await port.open({ baudRate: 115200 });
+    } catch (error) {
+      return;
+    }
+    let reader = null, greeted = false, buffer = "";
+    const decoder = new TextDecoder();
+    const timer = setTimeout(() => { if (!greeted && reader) reader.cancel().catch(() => {}); }, HELLO_TIMEOUT);
+    try {
+      reader = port.readable.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop().slice(-200);
+        for (const line of lines) {
+          const text = line.trim();
+          if (!greeted && KNOWN.some(word => text.startsWith(word))) {
+            greeted = true;
+            this._port = port;
+            this._writer = port.writable ? port.writable.getWriter() : null;
+            this.status = LEVER_CONNECTED;
+            greet(true);
+          }
+          if (greeted) this.read(text);
+        }
+      }
+    } catch (error) {
+      /* 뽑혔거나 읽기 실패 */
+    } finally {
+      clearTimeout(timer);
+      try { if (reader) reader.releaseLock(); } catch (error) { /* 이미 풀림 */ }
+      if (this._port === port) {
+        try { if (this._writer) this._writer.releaseLock(); } catch (error) { /* 이미 풀림 */ }
+        this._writer = null;
+        this._port = null;
+        this.position = null;
+        this.status = LEVER_LOST;
+      }
+      try { await port.close(); } catch (error) { /* 이미 닫힘 */ }
+    }
+  }
+  /** 아두이노가 보낸 한 줄 */
+  read(text) {
+    if (text === "PULL") {
+      this.status = LEVER_CONNECTED;
+      this._pulls += 1;
+    } else if (text === "JAM") {
+      this.status = LEVER_JAM;
+    } else if (text === "READY") {
+      this.status = LEVER_CONNECTED;
+    } else if (text.startsWith("POS:")) {
+      const value = parseInt(text.slice(4), 10);
+      if (!Number.isNaN(value)) this.position = clamp(value, 0, 100) / 100;
+    }
+  }
+  _send(text) {
+    if (!this._writer) return;
+    this._writer.write(new TextEncoder().encode(text)).catch(() => { /* 끊김은 읽기 쪽이 처리한다 */ });
+  }
+}
+
+// ================================================================ 릴 움직임 (ui/reels.py)
+// 띠의 칸 번호는 0, 1, 2가 돌리기 전 화면이고 음수 쪽이 위에서 내려올 그림이다.
+// scroll만큼 내려왔을 때 화면의 r번째 줄에는 (r - scroll)번 칸이 보인다.
+const START_TIME = 0.15;                 // 돌기 시작할 때 속도가 붙는 시간
+const BRAKE_TIME = 0.35;                 // 멈추기 직전 느려지는 시간
+const SETTLE_TIME = 0.3;                 // 덜컥 멈춘 뒤 흔들림이 가라앉는 시간
+
+class Reels {
+  constructor(before, result, danger = false, rng = new Rng()) {
+    this.before = before;
+    this.after = result.grid;
+    this.stopTimes = range(0, COLS).map(col => {
+      let stop = CFG.REEL_FIRST_STOP + CFG.REEL_STOP_GAP * col;
+      if (result.isSix && col >= 3) stop += CFG.SIX_SUSPENSE;     // 6이 두 개 나온 뒤 잠깐 뜸을 들인다
+      return stop;
+    });
+    this.duration = this.stopTimes[COLS - 1] + SETTLE_TIME;
+    this.distance = this.stopTimes.map(stop => Reels.planDistance(stop));
+    this.filler = Reels.makeFiller(danger, rng);
+  }
+  /** 지금까지 멈춘 릴 수 */
+  stopped(t) { return this.stopTimes.filter(stop => t >= stop).length; }
+
+  /** t초에 내려온 칸 수. 흔들림이 끝나면 정확히 정수 칸에 놓인다 */
+  scroll(col, t) {
+    const stop = this.stopTimes[col], distance = this.distance[col];
+    if (t >= stop) {
+      const after = t - stop;
+      return distance + 0.2 * Math.exp(-11 * after) * Math.sin(24 * after);
+    }
+    const brake = stop - BRAKE_TIME;
+    if (t <= brake) return Reels.cruise(t);
+    // 달리던 속도에서 시작해 목표 칸까지 매끄럽게 감속
+    const u = (t - brake) / BRAKE_TIME;
+    const speed = CFG.REEL_SPEED * BRAKE_TIME;
+    const start = Reels.cruise(brake);
+    return ((2 * u ** 3 - 3 * u ** 2 + 1) * start + (u ** 3 - 2 * u ** 2 + u) * speed
+            + (3 * u ** 2 - 2 * u ** 3) * distance + (u ** 3 - u ** 2) * speed * 0.2);
+  }
+  isFast(col, t) { return START_TIME < t && t < this.stopTimes[col] - BRAKE_TIME * 0.6; }
+
+  symbol(col, index) {
+    if (index >= 0 && index < ROWS) return this.before[index][col];
+    const landed = index + this.distance[col];
+    if (landed >= 0 && landed < ROWS) return this.after[landed][col];
+    return this.filler[pyMod(index * 7 + col * 13, this.filler.length)];
+  }
+  static cruise(t) {
+    if (t < START_TIME) return CFG.REEL_SPEED * t * t / (2 * START_TIME);
+    return CFG.REEL_SPEED * (t - START_TIME / 2);
+  }
+  /** 멈출 때까지의 거리. 이전 화면과 겹치지 않게 최소한은 지나간다 */
+  static planDistance(stop) {
+    const ideal = Reels.cruise(stop - BRAKE_TIME) + CFG.REEL_SPEED * BRAKE_TIME * 0.55;
+    return Math.max(ROWS + 1, pyRound(ideal));
+  }
+  static makeFiller(danger, rng) {
+    const filler = range(0, 31).map(() => rng.randrange(SYMBOL_NAMES.length));
+    if (danger) for (const i of rng.sample(31, 3)) filler[i] = SIX;     // 666이 나올 수 있을 때는 6이 스쳐 지나간다
+    return filler;
+  }
+}
+
+// ================================================================ 효과음 (ui/sound.py)
+// assets/sounds 에 파일이 있으면 python -m tools.build_web 이 이 페이지에 넣는다. 없으면 조용히 넘어간다
+class Sounds {
+  constructor(sources) {
+    this.buffers = {};
+    this.context = null;
+    const names = Object.keys(sources || {});
+    const Context = typeof window !== "undefined" && (window.AudioContext || window.webkitAudioContext);
+    if (!names.length || !Context) return;
+    try {
+      this.context = new Context();
+    } catch (error) {
+      return;                            // 소리 장치가 없어도 게임은 진행
+    }
+    for (const name of names) {
+      try {
+        const bytes = Uint8Array.from(atob(sources[name].split(",")[1]), c => c.charCodeAt(0));
+        this.context.decodeAudioData(bytes.buffer).then(buffer => { this.buffers[name] = buffer; }, () => {});
+      } catch (error) { /* 읽을 수 없는 파일은 건너뛴다 */ }
+    }
+  }
+  /** 브라우저는 손님이 키를 누르거나 클릭한 뒤에야 소리를 내게 한다 */
+  wake() {
+    if (this.context && this.context.state === "suspended") this.context.resume().catch(() => {});
+  }
+  play(name) {
+    const buffer = this.buffers[name];
+    if (!buffer) return;
+    this.wake();
+    const source = this.context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(this.context.destination);
+    source.start();
+  }
+}
+const NO_SOUND = { play() {}, wake() {} };
+
+// ================================================================ 게임 진행 (ui/app.py)
+const A = Object.freeze({
+  PULL: "pull", STOP: "stop", ODDS: "odds", RESET: "reset", STATS: "stats", FULLSCREEN: "fullscreen", MENU: "menu",
+  UP: "up", DOWN: "down", LEFT: "left", RIGHT: "right", CLOSE: "close", SAVE: "save",
+});
+const ATTRACT = "attract", SPIN = "spin", REVEAL = "reveal", DECIDE = "decide", RESULT = "result";
+// 처음 켰을 때 릴에 놓인 그림
+const IDLE_GRID = range(0, ROWS).map(r => range(0, COLS).map(c => (r * 2 + c) % SYMBOL_NAMES.length));
+const DANGER_FULL = 0.6;                 // 666 확률이 이만큼이면 방이 가장 붉다
+const HOLD_DELAY = 0.4, HOLD_GAP = 0.05; // 설정 화면에서 좌우 키를 누르고 있을 때
+const COMBO_FASTEST = 0.16;              // 줄이 아주 많을 때 터지는 간격
+const NOTICE_TIME = 4;                   // 아래쪽 안내 글이 보이는 시간
+
+const NO_LEVER = {
+  status: LEVER_NONE, position: null, connected: false, supported: false,
+  poll: () => false, unlock: () => {}, start: async () => {}, choose: async () => false,
+};
+
+class App {
+  constructor({ options, records, lever = NO_LEVER, rng = new Rng(), download = null, sounds = NO_SOUND } = {}) {
+    this.rng = rng;
+    this.options = options;
+    this.lever = lever;
+    this.records = records;
+    this.sounds = sounds;
+    this.download = download;            // (파일 이름, 글자) -> 내려받기. 없으면 하지 않는다
+    this.betIndex = 0;                   // 대기 화면에서 고른 배팅
+    this.popTimes = [];                  // 맞은 줄이 하나씩 터지는 시각
+    this._popsHeard = 0;
+    this._reelsHeard = 0;
+    this._leverWaiting = false;          // 당겨진 레버를 아직 풀어주지 않았는지
+    this.menuOpen = false;
+    this.menuPage = 0;
+    this.menuRow = 0;
+    this._held = 0;
+    this.menuTime = 0;
+    this.showStats = false;
+    this.lastRecord = null;              // 방금 끝난 손님의 기록
+    this.clock = 0;                      // 켜진 뒤 흐른 시간 (촛불, 조명용)
+    this.grid = IDLE_GRID;               // 지금 릴에 놓인 그림
+    this.oddsOpen = false;
+    this.oddsTime = 0;
+    this.notice = null;                  // { text, time } 운영자에게 잠깐 보여주는 글
+    this.estimate = new Estimate();
+    this._toAttract();
+  }
+
+  // ---------------- 입력
+  handle(action) {
+    if (action === A.STATS) {
+      this.showStats = !this.showStats;
+    } else if (action === A.SAVE) {
+      this.saveRecords();
+    } else if (action === A.RESET) {
+      this._showMenu(false);
+      this._reset();
+    } else if (action === A.MENU) {
+      this._showMenu(!this.menuOpen);
+    } else if (this.menuOpen) {
+      this._useMenu(action);
+    } else if (action === A.CLOSE) {
+      if (this.oddsOpen) this._showOdds(false);
+    } else if (action === A.ODDS) {
+      this._showOdds(!this.oddsOpen);
+    } else if (action === A.LEFT || action === A.DOWN) {
+      this.chooseBet(this.betIndex - 1);
+    } else if (action === A.RIGHT || action === A.UP) {
+      this.chooseBet(this.betIndex + 1);
+    } else if (action === A.PULL) {
+      if (this.state === ATTRACT || (this.canLeaveResult && this.result.isSix)) {
+        this.game = new Game(this.rng, this.bet);      // 게임오버 뒤에는 같은 배팅으로 바로 다시 시작
+        this._spin();
+      } else if (this.state === DECIDE) {
+        this._spin();
+      } else if (this.canLeaveResult) {
+        this._toAttract();
+      }
+      // 회전 중이거나 결과 공개 중이면 무시
+    } else if (action === A.STOP) {
+      if (this.state === ATTRACT) {
+        this.chooseBet(this.betIndex + 1);
+      } else if (this.state === DECIDE) {
+        this.game.stop();
+        this._finish();
+      } else if (this.canLeaveResult) {
+        this._toAttract();
+      }
+    }
+  }
+
+  get bet() { return BETS[this.betIndex]; }
+
+  /** 대기 화면에서만 바꿀 수 있다. 끝을 넘으면 처음으로 돌아간다 */
+  chooseBet(index) {
+    if (this.state === ATTRACT) {
+      this.betIndex = pyMod(index, BETS.length);
+      this.time = 0;
+    }
+  }
+
+  get canLeaveResult() {
+    if (this.state !== RESULT) return false;
+    return this.time >= (this.result.isSix ? CFG.GAMEOVER_HOLD : CFG.RESULT_HOLD);
+  }
+  get canPull() { return this.state === ATTRACT || this.state === DECIDE || this.canLeaveResult; }
+
+  /** 아래쪽에 잠깐 보여주는 안내 */
+  say(text) { this.notice = { text, time: 0 }; }
+
+  saveRecords() {
+    const file = this.records.csv();
+    if (!file) {
+      this.say(WEB.NOTHING_TO_SAVE);
+      return;
+    }
+    if (this.download) this.download(fill(WEB.CSV_NAME, { 날짜: dayOf(this.records.now()) }), file.text);
+    this.say(fill(WEB.SAVED, { 판수: file.count }));
+  }
+
+  // ---------------- 설정 화면
+  _showMenu(open) {
+    this.menuOpen = open;
+    this.menuTime = 0;
+  }
+  get menuRows() { return PAGES[this.menuPage].rows; }
+  /** 설정 화면의 줄 수. 되돌리기 줄이 있으면 하나 더 */
+  get menuCount() { return this.menuRows.length + (PAGES[this.menuPage].reset ? 1 : 0); }
+  /** 고른 설정 줄. 되돌리기 줄이면 null */
+  get menuItem() { return this.menuRow < this.menuRows.length ? this.menuRows[this.menuRow] : null; }
+
+  _useMenu(action) {
+    this.menuTime = 0;
+    const count = this.menuCount;
+    if (action === A.ODDS) {                 // Tab
+      this.menuPage = (this.menuPage + 1) % PAGES.length;
+      this.menuRow = 0;
+    } else if (action === A.UP) {
+      this.menuRow = pyMod(this.menuRow - 1, count);
+    } else if (action === A.DOWN) {
+      this.menuRow = pyMod(this.menuRow + 1, count);
+    } else if (action === A.CLOSE) {
+      this._showMenu(false);
+    } else if ([A.LEFT, A.RIGHT, A.PULL, A.STOP].includes(action)) {
+      const item = this.menuItem;
+      if (item && item.action) {
+        this.runTool(item.action);
+        return;
+      }
+      const mix = JSON.stringify(this.options.mix);
+      if (item) this.options.step(item.key, action === A.LEFT ? -1 : 1);
+      else if (action !== A.LEFT) this.options.reset(this.menuPage);
+      if (JSON.stringify(this.options.mix) !== mix) this.estimate.restart();
+    }
+  }
+
+  /** 설정 화면 마지막 장의 줄을 눌렀을 때 */
+  runTool(name) {
+    if (name === "save") {
+      this.saveRecords();
+    } else if (name === "lever" && this.lever.supported && !this.lever.connected) {
+      this.lever.choose().then(found => {
+        if (found === true) this.say(WEB.LEVER_OK);
+        else if (found === false) this.say(WEB.LEVER_SILENT);
+      });
+    }
+  }
+
+  /** 설정 화면 마지막 장에서 값 대신 보여주는 글 */
+  toolValue(row) {
+    if (row.action === "save") return WEB.SAVE_VALUE;
+    if (!this.lever.supported) return WEB.LEVER_UNSUPPORTED;
+    return WEB.LEVER_STATE[this.lever.status] || WEB.LEVER_STATE[LEVER_NONE];
+  }
+
+  /** 마우스로 설정 화면을 눌렀을 때. row가 null이면 줄이 아닌 곳 */
+  clickMenu(row, action) {
+    if (row !== null && row < this.menuCount) this.menuRow = row;
+    if (action !== null) this._useMenu(action);
+  }
+
+  /** 설정 화면에서 좌우 키를 누르고 있으면 숫자가 계속 바뀐다 */
+  hold(action, dt) {
+    if (action === null || !this.menuOpen || !this.menuItem || !this.menuItem.isNumber) {
+      this._held = 0;
+      return;
+    }
+    this._held += dt;
+    while (this._held >= HOLD_DELAY) {
+      this._held -= HOLD_GAP;
+      this._useMenu(action);
+    }
+  }
+
+  // ---------------- 실물 레버
+  _updateLever() {
+    if (this.lever.poll()) {
+      this._leverWaiting = true;
+      if (!this.menuOpen) this.handle(A.PULL);
+    }
+    // 다시 당겨도 되는 때가 오면 잠금을 풀어준다
+    if (this._leverWaiting && (this.canPull || this.menuOpen)) {
+      this._leverWaiting = false;
+      this.lever.unlock();
+    }
+  }
+  /** 직원이 알아야 하는 레버 문제. 없으면 null */
+  get leverTrouble() {
+    const status = this.lever.status;
+    return status === LEVER_LOST || status === LEVER_JAM ? status : null;
+  }
+
+  // ---------------- 시간 흐름
+  update(dt) {
+    this.clock += dt;
+    if (this.notice) {
+      this.notice.time += dt;
+      if (this.notice.time >= NOTICE_TIME) this.notice = null;
+    }
+    this._updateLever();
+    this.estimate.work();
+    if (this.menuOpen) {                     // 설정을 바꾸는 동안 게임은 멈춰 있다
+      this.menuTime += dt;
+      if (this.menuTime >= CFG.MENU_TIMEOUT) this._showMenu(false);
+      return;
+    }
+    this.time += dt;
+    this.oddsTime += dt;
+    if (this.oddsOpen && this.oddsTime >= CFG.ODDS_TIMEOUT) this._showOdds(false);
+    if (this.state === SPIN) {
+      const stopped = this.stoppedReels;
+      if (stopped > this._reelsHeard) {
+        this._reelsHeard = stopped;
+        this.sounds.play("reel_stop");
+      }
+      if (this.time >= this.reels.duration) {
+        this._set(REVEAL);
+        this._popsHeard = 0;
+        this._playResultSound();
+      }
+    } else if (this.state === REVEAL) {
+      if (this.popped > this._popsHeard) {       // 한 줄 터질 때마다
+        this._popsHeard = this.popped;
+        this.sounds.play("win");
+      }
+      if (this.time >= this.revealTime) {
+        if (this.game.isOver) this._finish();
+        else this._set(DECIDE);
+      }
+    } else if (this.state === ATTRACT && this.time >= CFG.BET_TIMEOUT) {
+      this.chooseBet(0);
+    } else if (this.state === DECIDE && this.time >= CFG.DECIDE_TIMEOUT) {
+      this.handle(A.STOP);
+    } else if (this.state === RESULT && this.time >= CFG.RESULT_TIMEOUT) {
+      this._toAttract();
+    }
+  }
+
+  // ---------------- 화면이 읽어 가는 값
+  get stoppedReels() { return this.state === SPIN ? this.reels.stopped(this.time) : COLS; }
+
+  /** 방이 얼마나 붉어질지. 0 ~ 1 */
+  get danger() {
+    if (this.menuOpen && this.menuItem && this.menuItem.key === "scary") return 1;    // 무서운 연출을 미리 보여준다
+    if (this.game === null) return 0.35 * this.betIndex / Math.max(1, BETS.length - 1);  // 많이 걸수록 시작 전부터 조금씩 붉다
+    if (this.result.isSix && (this.state === REVEAL || this.state === RESULT)) return 1;
+    const spin = this.game.spins + (this.state === DECIDE ? 1 : 0);
+    return this.state !== RESULT ? Math.min(1, this.game.bet.riskFor(spin) / DANGER_FULL) : 0;
+  }
+
+  /** 회전 중에는 결과를 미리 보여주지 않는다 */
+  get shownCoins() {
+    if (this.game === null) return this.bet.coins;
+    if (this.state === SPIN) return this.result.coinsBefore;
+    if (this.state === REVEAL) {
+      let before, after, ratio;
+      if (this.popped) {                     // 줄이 터질 때마다 그만큼씩 올라간다
+        before = this._coinsAfter(this.popped - 1);
+        after = this._coinsAfter(this.popped);
+        ratio = Math.min(1, this.popAge / 0.2);
+      } else {
+        before = this.result.coinsBefore;
+        after = this.result.coinsAfter;
+        ratio = Math.min(1, this.time / (CFG.REVEAL_TIME * 0.6));
+      }
+      return pyRound(before + (after - before) * ratio);
+    }
+    return this.game.coins;
+  }
+
+  /** 지금까지 터진 줄 수 (동시에 맞은 줄은 한 줄씩 차례로 터진다) */
+  get popped() {
+    if (this.result === null || this.result.win === null || this.state === SPIN) return 0;
+    if (this.state !== REVEAL) return this.popTimes.length;
+    return this.popTimes.filter(t => this.time >= t).length;
+  }
+  /** 마지막 줄이 터지고 흐른 시간 */
+  get popAge() { return this.time - this.popTimes[this.popped - 1]; }
+  get revealTime() {
+    if (this.result.isSix) return CFG.SIX_REVEAL_TIME;
+    return CFG.REVEAL_TIME + (this.popTimes.length ? this.popTimes[this.popTimes.length - 1] : 0);
+  }
+  /** 앞에서부터 count줄까지 곱한 배수 */
+  runningMultiplier(count) { return prod(this.result.win.lines.slice(0, count).map(line => line.multiplier)); }
+
+  _coinsAfter(count) {
+    if (count === this.popTimes.length) return this.result.coinsAfter;
+    return multiply(this.result.coinsBefore, this.runningMultiplier(count), this.game.top);
+  }
+  static planPops(count) {
+    const times = [];
+    let gap = CFG.COMBO_STEP;
+    for (let i = 0; i < count; i++) {
+      times.push(times.length ? times[times.length - 1] + gap : 0);
+      if (times.length > 1) gap = Math.max(Math.min(COMBO_FASTEST, CFG.COMBO_STEP), gap * 0.85);
+    }
+    return times;
+  }
+
+  // ---------------- 내부
+  _set(state) {
+    this.state = state;
+    this.time = 0;
+  }
+  _toAttract() {
+    this.game = null;
+    this.result = null;
+    this.reels = null;
+    this.betIndex = 0;                       // 다음 손님이 모르고 큰 배팅으로 시작하지 않게
+    this._showOdds(false);
+    this._set(ATTRACT);
+  }
+  _showOdds(open) {
+    this.oddsOpen = open;
+    this.oddsTime = 0;
+    if (open && this.state === DECIDE) this.time = 0;     // 확률을 읽는 동안 자동으로 멈추지 않게
+  }
+  _spin() {
+    const canBeSix = this.game.nextRisk > 0;
+    this.result = this.game.pull();
+    this.popTimes = App.planPops(this.result.win ? this.result.win.lines.length : 0);
+    this.reels = new Reels(this.grid, this.result, canBeSix);
+    this.grid = this.result.grid;
+    this._reelsHeard = 0;
+    this._set(SPIN);
+    this.sounds.play("spin");
+  }
+  _playResultSound() {
+    if (this.result.isSix) this.sounds.play("six");
+    else if (this.result.win && this.result.win.isJackpot) {
+      this._popsHeard = 1;                   // 잭팟은 줄 소리 대신 잭팟 소리만
+      this.sounds.play("jackpot");
+    }
+  }
+  _finish() {
+    this.lastRecord = this.records.add(this.game.coins, this.game.spins, this.game.endReason, this.game.bet.coins);
+    this._set(RESULT);
+    if (this.game.coins > 0) this.sounds.play("cashout");
+  }
+  _reset() {
+    if (this.game !== null && this.state !== RESULT) {
+      this.records.add(this.shownCoins, this.game.spins, RESET, this.game.bet.coins);
+    }
+    this._toAttract();
+  }
+}
+
+// ================================================================ 픽셀 도형 (pygame.draw 를 그대로 옮김)
+// 캔버스의 선과 도형은 가장자리가 부드럽게 번지지만, 이 게임은 파이썬 버전처럼 픽셀이 또렷해야 한다.
+// 그래서 pygame이 칠하는 점을 같은 방법으로 계산해 fill(x, y, 너비, 높이)로 칠한다.
+const trunc = Math.trunc;
+
+/** 두 끝의 순서와 상관없는 가로줄 (pygame drawhorzlineclipbounding) */
+function hline(fill, x1, y, x2) {
+  if (x2 < x1) [x1, x2] = [x2, x1];
+  fill(x1, y, x2 - x1 + 1, 1);
+}
+
+/** 속이 찬 원 (pygame.draw.circle) */
+function rasterCircle(fill, x0, y0, radius) {
+  if (radius < 1) return;
+  let f = 1 - radius, ddFx = 0, ddFy = -2 * radius, x = 0, y = radius;
+  while (x < y) {
+    if (f >= 0) {
+      y--;
+      ddFy += 2;
+      f += ddFy;
+    }
+    x++;
+    ddFx += 2;
+    f += ddFx + 1;
+    if (f >= 0) {
+      hline(fill, x0 - x, y0 + y - 1, x0 + x - 1);
+      hline(fill, x0 - x, y0 - y, x0 + x - 1);
+    }
+    hline(fill, x0 - y, y0 + x - 1, x0 + y - 1);
+    hline(fill, x0 - y, y0 - x, x0 + y - 1);
+  }
+}
+
+/** 1픽셀 선 (pygame draw_line) */
+function rasterThinLine(fill, x1, y1, x2, y2) {
+  if (y1 === y2) {
+    hline(fill, x1, y1, x2);
+    return;
+  }
+  if (x1 === x2) {
+    fill(x1, Math.min(y1, y2), 1, Math.abs(y2 - y1) + 1);
+    return;
+  }
+  const dx = Math.abs(x2 - x1), sx = x1 < x2 ? 1 : -1, dy = Math.abs(y2 - y1), sy = y1 < y2 ? 1 : -1;
+  let err = trunc((dx > dy ? dx : -dy) / 2);
+  while (x1 !== x2 || y1 !== y2) {
+    fill(x1, y1, 1, 1);
+    const e2 = err;
+    if (e2 > -dx) {
+      err -= dy;
+      x1 += sx;
+    }
+    if (e2 < dy) {
+      err += dx;
+      y1 += sy;
+    }
+  }
+  fill(x2, y2, 1, 1);
+}
+
+/** 두께가 있는 선 (pygame.draw.line). 화면 밖으로 나가는 선에는 쓰지 않는다 */
+function rasterLine(fill, x1, y1, x2, y2, width) {
+  if (width < 1) return;
+  if (width === 1) {
+    rasterThinLine(fill, x1, y1, x2, y2);
+    return;
+  }
+  const sign = (value, zero) => (value > 0 ? 1 : value < 0 ? -1 : zero);
+  const endX = x2, endY = y2;
+  const xinc = Math.abs(x1 - x2) <= Math.abs(y1 - y2);      // 세로에 가까우면 가로로 두껍게
+  const dx = Math.abs(x2 - x1), sx = x1 < x2 ? 1 : -1, dy = Math.abs(y2 - y1), sy = y1 < y2 ? 1 : -1;
+  let err = trunc((dx > dy ? dx : -dy) / 2);
+  let low = (xinc ? x1 : y1) - trunc((width - 1) / 2), high = (xinc ? x1 : y1) + trunc(width / 2);
+  const draw = () => (xinc ? hline(fill, low, y1, high) : fill(x1, low, 1, high - low + 1));
+  const step = () => {
+    const e2 = err;
+    if (e2 > -dx) {
+      err -= dy;
+      x1 += sx;
+      if (xinc) {
+        low += sx;
+        high += sx;
+      }
+    }
+    if (e2 < dy) {
+      err += dx;
+      y1 += sy;
+      if (!xinc) {
+        low += sy;
+        high += sy;
+      }
+    }
+  };
+  while (sign(x1 - x2, sx) !== sx || sign(y1 - y2, sy) !== sy) {
+    draw();
+    step();
+  }
+  while (xinc ? y1 !== endY : x1 !== endX) {
+    draw();
+    step();
+  }
+  draw();
+}
+
+/** 속이 찬 다각형 (pygame.draw.polygon). 점의 소수점은 버린다 */
+function rasterPolygon(fill, points) {
+  const xs = points.map(p => trunc(p[0])), ys = points.map(p => trunc(p[1])), n = points.length;
+  const miny = Math.min(...ys), maxy = Math.max(...ys);
+  if (miny === maxy) {
+    hline(fill, Math.min(...xs), miny, Math.max(...xs));
+    return;
+  }
+  for (let y = miny; y <= maxy; y++) {
+    const cross = [];
+    for (let i = 0; i < n; i++) {
+      const p = i ? i - 1 : n - 1;
+      let x1, y1, x2, y2;
+      if (ys[p] < ys[i]) [x1, y1, x2, y2] = [xs[p], ys[p], xs[i], ys[i]];
+      else if (ys[p] > ys[i]) [x1, y1, x2, y2] = [xs[i], ys[i], xs[p], ys[p]];
+      else continue;                      // 가로 변은 아래에서 따로
+      if ((y >= y1 && y < y2) || (y === maxy && y2 === maxy)) cross.push(trunc((y - y1) * (x2 - x1) / (y2 - y1) + x1));
+    }
+    cross.sort((a, b) => a - b);
+    for (let i = 0; i + 1 < cross.length; i += 2) hline(fill, cross[i], y, cross[i + 1]);
+  }
+  for (let i = 0; i < n; i++) {
+    const p = i ? i - 1 : n - 1, y = ys[i];
+    if (miny < y && ys[p] === y && y < maxy) hline(fill, xs[i], y, xs[p]);
+  }
+}
+
+/** 속이 찬 타원 (pygame.draw.ellipse). 네모의 소수점은 버린다 */
+function rasterEllipse(fill, left, top, width, height) {
+  const x = trunc(left), y = trunc(top);
+  width = trunc(width);
+  height = trunc(height);
+  if (width < 1 || height < 1) return;
+  if (width === 1) {
+    rasterThinLine(fill, x, y, x, y + height - 1);
+    return;
+  }
+  if (height === 1) {
+    hline(fill, x, y, x + width - 1);
+    return;
+  }
+  const x0 = x + trunc(width / 2), y0 = y + trunc(height / 2);
+  const xo = (width + 1) % 2, yo = (height + 1) % 2;
+  const a = trunc(width / 2), b = trunc(height / 2);
+  let px = 0, py = b;
+  let d1 = b * b - a * a * b + 0.25 * a * a;
+  let dx = 2 * b * b * px, dy = 2 * a * a * py;
+  const rows = () => {
+    hline(fill, x0 - px, y0 - py, x0 + px - xo);
+    hline(fill, x0 - px, y0 + py - yo, x0 + px - xo);
+  };
+  while (dx < dy) {
+    rows();
+    px++;
+    dx += 2 * b * b;
+    if (d1 < 0) d1 += dx + b * b;
+    else {
+      py--;
+      dy -= 2 * a * a;
+      d1 += dx - dy + b * b;
+    }
+  }
+  let d2 = b * b * ((px + 0.5) * (px + 0.5)) + a * a * ((py - 1) * (py - 1)) - a * a * b * b;
+  while (py >= 0) {
+    rows();
+    py--;
+    dy -= 2 * a * a;
+    if (d2 > 0) d2 += a * a - dy;
+    else {
+      px++;
+      dx += 2 * b * b;
+      d2 += dx - dy + a * a;
+    }
+  }
+}
+
+/** 둥근 모서리 한 귀퉁이 (pygame draw_circle_quadrant). corner: 0 오른쪽 위, 1 왼쪽 위, 2 왼쪽 아래, 3 오른쪽 아래 */
+function rasterQuadrant(fill, x0, y0, radius, thickness, corner) {
+  const dot = (x, y) => fill(x, y, 1, 1);
+  const [tr, tl, bl, br] = [0, 1, 2, 3].map(i => i === corner);
+  if (radius === 1) {
+    if (tr) dot(x0, y0 - 1);
+    if (tl) dot(x0 - 1, y0 - 1);
+    if (bl) dot(x0 - 1, y0);
+    if (br) dot(x0, y0);
+    return;
+  }
+  const filled = thickness === 0;
+  let f = 1 - radius, ddFx = 0, ddFy = -2 * radius, x = 0, y = radius;
+  let iy = radius - thickness, iF = 1 - iy, iddFx = 0, iddFy = -2 * iy;
+  while (x < y) {
+    if (f >= 0) {
+      y--;
+      ddFy += 2;
+      f += ddFy;
+    }
+    if (!filled && iF >= 0) {
+      iy--;
+      iddFy += 2;
+      iF += iddFy;
+    }
+    x++;
+    ddFx += 2;
+    f += ddFx + 1;
+    if (filled) {                        // 속이 찬 귀퉁이
+      if (tr) {
+        fill(x0 + y - 1, y0 - x, 1, x + 1);
+        fill(x0 + x - 1, y0 - y, 1, y + 1);
+      }
+      if (tl) {
+        fill(x0 - y, y0 - x, 1, x + 1);
+        fill(x0 - x, y0 - y, 1, y + 1);
+      }
+      if (bl) {
+        if (x > 0) fill(x0 - y, y0, 1, x);
+        if (y > 0) fill(x0 - x, y0, 1, y);
+      }
+      if (br) {
+        if (x > 0) fill(x0 + y - 1, y0, 1, x);
+        if (y > 0) fill(x0 + x - 1, y0, 1, y);
+      }
+      continue;
+    }
+    iddFx += 2;
+    iF += iddFx + 1;
+    if (thickness > 1) thickness = y - iy;
+    for (let i = 0; i < thickness; i++) {
+      const y1 = y - i;
+      if (tr) {
+        if (y0 - y1 < y0 - x) dot(x0 + x - 1, y0 - y1);
+        if (x0 + y1 - 1 >= x0 + x - 1) dot(x0 + y1 - 1, y0 - x);
+      }
+      if (tl) {
+        if (y0 - y1 <= y0 - x) dot(x0 - x, y0 - y1);
+        if (x0 - y1 < x0 - x) dot(x0 - y1, y0 - x);
+      }
+      if (bl) {
+        if (x0 - y1 <= x0 - x) dot(x0 - y1, y0 + x - 1);
+        if (y0 + y1 - 1 > y0 + x - 1) dot(x0 - x, y0 + y1 - 1);
+      }
+      if (br) {
+        if (y0 + y1 - 1 >= y0 + x - 1) dot(x0 + x - 1, y0 + y1 - 1);
+        if (x0 + y1 - 1 > x0 + x - 1) dot(x0 + y1 - 1, y0 + x - 1);
+      }
+    }
+  }
+}
+
+/** 둥근 네모 (pygame.draw.rect 에 border_radius). width가 0이면 속을 채운다 */
+function rasterRoundRect(fill, rect, width, radius) {
+  const { x, y, w, h } = rect;
+  if (radius <= 0 || w < 2 || h < 2) {    // pygame도 이때는 그냥 네모
+    if (width > 0 && width * 2 < w && width * 2 < h) {
+      fill(x, y, w, width);
+      fill(x, y + h - width, w, width);
+      fill(x, y + width, width, h - 2 * width);
+      fill(x + w - width, y + width, width, h - 2 * width);
+    } else fill(x, y, w, h);
+    return;
+  }
+  if (width > trunc(w / 2) || width > trunc(h / 2)) width = Math.max(trunc(w / 2), trunc(h / 2));
+  const x1 = x, y1 = y, x2 = x + w - 1, y2 = y + h - 1;
+  let r = radius;
+  if (2 * r > x2 - x1 + 1 || 2 * r > y2 - y1 + 1) {         // 네모보다 큰 귀퉁이는 줄인다
+    const f = Math.min(Math.fround((x2 - x1 + 1) / (2 * r)), Math.fround((y2 - y1 + 1) / (2 * r)));
+    r = trunc(Math.fround(r * f));
+  }
+  if (width === 0) {
+    rasterPolygon(fill, [[x1, y1 + r], [x1 + r, y1], [x2 - r, y1], [x2, y1 + r],
+                         [x2, y2 - r], [x2 - r, y2], [x1 + r, y2], [x1, y2 - r]]);
+  } else {
+    const near = trunc(width / 2) - 1 + width % 2, far = trunc(width / 2);
+    const edge = (a, b, c, d, gap) => {
+      if (gap) for (let i = 0; i < width; i++) fill(...gap(i), 1, 1);
+      else rasterLine(fill, a, b, c, d, width);
+    };
+    edge(x1 + r, y1 + near, x2 - r, y1 + near, x2 - r === x1 + r && (i => [x1 + r, y1 + i]));
+    edge(x1 + near, y1 + r, x1 + near, y2 - r, y2 - r === y1 + r && (i => [x1 + i, y1 + r]));
+    edge(x1 + r, y2 - far, x2 - r, y2 - far, x2 - r === x1 + r && (i => [x1 + r, y2 - i]));
+    edge(x2 - far, y1 + r, x2 - far, y2 - r, y2 - r === y1 + r && (i => [x2 - i, y1 + r]));
+  }
+  rasterQuadrant(fill, x2 - r + 1, y1 + r, r, width, 0);
+  rasterQuadrant(fill, x1 + r, y1 + r, r, width, 1);
+  rasterQuadrant(fill, x1 + r, y2 - r + 1, r, width, 2);
+  rasterQuadrant(fill, x2 - r + 1, y2 - r + 1, r, width, 3);
+}
+
+// ================================================================ 화면 그리기 (ui/draw.py)
+// 640x360의 작은 그림판에 그린 뒤 크게 늘려 거친 픽셀 느낌을 낸다
+class Rect {
+  constructor(x, y, w, h) { Object.assign(this, { x, y, w, h }); }
+  get right() { return this.x + this.w; }
+  get bottom() { return this.y + this.h; }
+  get centerx() { return this.x + Math.floor(this.w / 2); }
+  get centery() { return this.y + Math.floor(this.h / 2); }
+  get center() { return [this.centerx, this.centery]; }
+  contains(px, py) { return px >= this.x && px < this.right && py >= this.y && py < this.bottom; }
+  inflate(dw, dh) { return new Rect(this.x - Math.floor(dw / 2), this.y - Math.floor(dh / 2), this.w + dw, this.h + dh); }
+  move(dx, dy) { return new Rect(this.x + dx, this.y + dy, this.w, this.h); }
+}
+
+const SIZE = [640, 360];
+const CELL_W = 46, CELL_H = 50;
+const GRID = new Rect(205, 74, CELL_W * COLS, CELL_H * ROWS);
+// 기계에 붙은 표시창과 버튼
+const COIN_BOX = new Rect(216, 10, 209, 40);
+const MESSAGE_BOX = new Rect(182, 246, 277, 43);
+const PULL_BUTTON = new Rect(178, 307, 128, 44);
+const STOP_BUTTON = new Rect(334, 307, 128, 44);
+const LEVER_AREA = new Rect(472, 50, 50, 210);
+const ODDS_BUTTON = new Rect(22, 282, 128, 20);
+const ODDS_PANEL = new Rect(3, 8, 168, 344);
+const MONITOR = new Rect(531, 95, 103, 123);
+const MENU_BUTTON = new Rect(566, 340, 70, 16);
+const MENU_PANEL = new Rect(150, 3, 340, 240);
+const MENU_ROWS = new Rect(158, 33, 324, 190);
+const MENU_HEAD = new Rect(150, 3, 340, 28);           // 누르면 다음 장
+const MENU_STEP = MENU_ROWS.h / Math.max(12, Math.max(...PAGES.map(page => page.rows.length)) + 1);
+const BET_BOXES = BETS.map((_, i) => new Rect(GRID.centerx - 33 * BETS.length + 66 * i + 4, GRID.y + 64, 58, 22));
+const MENU_VALUE_X = 312;
+
+const CANDLES = [[590, 293, 1.0], [612, 307, 0.8], [40, 303, 1.0], [64, 315, 0.8]];
+const EYES = [[498, 64], [8, 320], [610, 66], [505, 322], [120, 44], [560, 268], [150, 326], [28, 46]];
+// '더 무섭게'에서 더 뜨는 눈
+const MORE_EYES = [[590, 246], [14, 246], [520, 30], [70, 30], [618, 226], [486, 344], [168, 250], [612, 18],
+                   [10, 58], [540, 340], [156, 8], [466, 8]];
+
+const BLACK = [0, 0, 0], WHITE = [245, 238, 220], DIM = [150, 128, 110], BLUE = [120, 190, 255];
+const ORANGE = [255, 140, 30], AMBER = [255, 196, 70], RED = [255, 48, 36];
+const GREEN = [90, 235, 110], PINK = [255, 60, 200], INK = [34, 16, 8];
+const DARK_RED = [112, 8, 8], PHOSPHOR = [130, 255, 150], PHOSPHOR_DIM = [60, 140, 76];
+const LINE_COLORS = [PINK, [80, 215, 255], [120, 255, 120], [255, 170, 50]];    // 터진 순서대로 쓰는 네온 색
+
+const SEGMENTS = { 0: "abcdef", 1: "bc", 2: "abged", 3: "abgcd", 4: "fgbc", 5: "afgcd", 6: "afgedc", 7: "abc",
+                   8: "abcdefg", 9: "abcdfg" };
+const FONT = '"Gulim", "굴림", "GulimChe", "Dotum", "돋움", "Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", "Nanum Gothic", sans-serif';
+// 레버 상태를 알려주는 글자
+const LEVER_TEXT = { [LEVER_NONE]: TEXTS.LEVER_NONE, [LEVER_CONNECTED]: TEXTS.LEVER_CONNECTED,
+                     [LEVER_LOST]: TEXTS.LEVER_LOST, [LEVER_JAM]: TEXTS.LEVER_JAM };
+
+const css = color => `rgb(${color[0]},${color[1]},${color[2]})`;
+const rgba = (color, alpha) => `rgba(${color[0]},${color[1]},${color[2]},${alpha})`;
+const mix = (a, b, t) => a.map((x, i) => pyRound(x + (b[i] - x) * t));
+const easeOut = t => 1 - (1 - clamp(t, 0, 1)) ** 3;
+const number = value => g(pyRoundTo(value, 2));
+const percent = value => `${pyFixed(value * 100, value > 0 && value < 0.001 ? 2 : 1)}%`;
+
+function makeCanvas(w, h) {
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(w));
+  canvas.height = Math.max(1, Math.round(h));
+  return canvas;
+}
+function pen(canvas, options) {
+  const ctx = canvas.getContext("2d", options);
+  ctx.imageSmoothingEnabled = false;
+  return ctx;
+}
+/** pygame.transform.scale 이 고르는 원래 점: 새 그림의 i번째 점은 floor(i × 원래 크기 / 새 크기) */
+function nearestSteps(from, to) {
+  const steps = new Int32Array(Math.max(0, to));
+  for (let i = 0; i < to; i++) steps[i] = Math.floor((i * from) / to);
+  return steps;
+}
+// 그림의 점(RGBA)을 기억해 둔다. 그래픽 카드에 있는 그림을 다시 읽어 오면 처음 한 번이 아주 느려서
+// (첫 당첨 때 0.2초 멈춤), 점을 직접 계산해 만든 그림은 만들 때 점을 같이 적어 둔다.
+const PIXELS = new WeakMap();
+function pixelsOf(image) {
+  let data = PIXELS.get(image);
+  if (!data) {
+    const canvas = makeCanvas(image.width, image.height);
+    const ctx = pen(canvas, { willReadFrequently: true });
+    ctx.drawImage(image, 0, 0);
+    data = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    PIXELS.set(image, data);
+  }
+  return data;
+}
+/** 점 배열로 그림을 만든다 (점은 기억해 둔다) */
+function canvasFrom(pixels, w, h) {
+  const canvas = makeCanvas(w, h), image = new ImageData(pixels, w, h);
+  pen(canvas).putImageData(image, 0, 0);
+  PIXELS.set(canvas, image);
+  return canvas;
+}
+/** 점 배열을 pygame.transform.scale 처럼 늘이거나 줄인다 */
+function nearestPixels(from, sw, sh, w, h) {
+  const to = new Uint8ClampedArray(w * h * 4);
+  const xs = nearestSteps(sw, w), ys = nearestSteps(sh, h);
+  for (let y = 0, o = 0; y < h; y++) {
+    const row = ys[y] * sw;
+    for (let x = 0; x < w; x++, o += 4) {
+      const i = (row + xs[x]) * 4;
+      to[o] = from[i];
+      to[o + 1] = from[i + 1];
+      to[o + 2] = from[i + 2];
+      to[o + 3] = from[i + 3];
+    }
+  }
+  return to;
+}
+/** 브라우저의 늘이기는 점의 가운데를 보고 고르므로 pygame과 한 칸씩 어긋난다. 그래서 직접 옮긴다 */
+function scaleNearest(image, w, h) {
+  w = Math.max(1, Math.round(w));
+  h = Math.max(1, Math.round(h));
+  const source = pixelsOf(image);
+  return canvasFrom(nearestPixels(source.data, source.width, source.height, w, h), w, h);
+}
+
+/** 가운데가 밝은 빛 번짐. 더하기(lighter)로 겹쳐 쓴다 */
+function radial(radius, color) {
+  const size = radius * 2, pixels = new Uint8ClampedArray(size * size * 4);
+  for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+  for (let r = radius; r > 0; r -= 2) {
+    const [red, green, blue] = mix(BLACK, color, (1 - r / radius) ** 2);
+    rasterCircle((x, y, w, h) => {
+      for (let yy = Math.max(0, y); yy < Math.min(size, y + h); yy++) {
+        for (let xx = Math.max(0, x); xx < Math.min(size, x + w); xx++) {
+          const i = (yy * size + xx) * 4;
+          pixels[i] = red;
+          pixels[i + 1] = green;
+          pixels[i + 2] = blue;
+        }
+      }
+    }, radius, radius, r);
+  }
+  return canvasFrom(pixels, size, size);
+}
+/** 밝기만 낮춘 그림 (투명한 곳은 그대로) */
+function dimmed(image, level) {
+  const from = pixelsOf(image).data, to = new Uint8ClampedArray(from.length);
+  for (let i = 0; i < from.length; i += 4) {           // pygame BLEND_RGBA_MULT: (색 × 밝기 + 255) >> 8
+    to[i] = (from[i] * level + 255) >> 8;
+    to[i + 1] = (from[i + 1] * level + 255) >> 8;
+    to[i + 2] = (from[i + 2] * level + 255) >> 8;
+    to[i + 3] = from[i + 3];
+  }
+  return canvasFrom(to, image.width, image.height);
+}
+/** 빠르게 내려올 때 쓰는 세로로 번진 그림 */
+function blurred(image) {
+  const reach = 14, w = image.width, h = image.height;
+  const from = pixelsOf(image).data, out = new Uint8ClampedArray(w * (h + reach * 2) * 4);
+  for (let dy = -reach; dy <= reach; dy += 4) {
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4, o = ((reach + dy + y) * w + x) * 4;
+        const sA = (from[i + 3] * 62 + 255) >> 8;       // 흐린 그림: 투명도만 (a × 62 + 255) >> 8
+        const dA = out[o + 3];
+        if (dA) {                                        // pygame 이 투명한 그림끼리 겹칠 때 쓰는 셈 (ALPHA_BLEND)
+          for (let c = 0; c < 3; c++) out[o + c] = out[o + c] + (((from[i + c] - out[o + c]) * sA + from[i + c]) >> 8);
+          out[o + 3] = sA + dA - Math.floor((sA * dA) / 255);
+        } else {
+          out[o] = from[i];
+          out[o + 1] = from[i + 1];
+          out[o + 2] = from[i + 2];
+          out[o + 3] = sA;
+        }
+      }
+    }
+  }
+  return canvasFrom(out, w, h + reach * 2);
+}
+/** 릴이 둥근 통처럼 보이게 위아래를 어둡게 */
+function makeEdge() {
+  const canvas = makeCanvas(GRID.w, GRID.h), ctx = pen(canvas);
+  const reach = 26;
+  for (let i = 0; i < reach; i++) {
+    ctx.fillStyle = `rgba(0,0,0,${pyRound(225 * (1 - i / reach) ** 1.6) / 255})`;
+    ctx.fillRect(0, i, GRID.w, 1);
+    ctx.fillRect(0, GRID.h - 1 - i, GRID.w, 1);
+  }
+  return canvas;
+}
+/**
+ * pygame.transform.smoothscale 로 늘리기 (RGBA 점 배열). 이 컴퓨터의 pygame(SSE 판)과 같은 셈:
+ * 가로 먼저, 이웃한 두 점을 0~256 무게로 섞고 8비트 민다. 그다음 세로를 같은 방법으로.
+ */
+function smoothExpand(src, sw, sh, dw, dh) {
+  let pixels = src, w = sw;
+  if (dw !== sw) {
+    const tmp = new Uint8ClampedArray(dw * sh * 4);
+    for (let x = 0; x < dw; x++) {
+      const i0 = Math.floor((x * (sw - 1)) / dw), m1 = Math.floor((256 * ((x * (sw - 1)) % dw)) / dw), m0 = 256 - m1;
+      const i1 = Math.min(i0 + 1, sw - 1);
+      for (let y = 0; y < sh; y++) {
+        const a = (y * sw + i0) * 4, b = (y * sw + i1) * 4, o = (y * dw + x) * 4;
+        for (let c = 0; c < 4; c++) tmp[o + c] = (src[a + c] * m0 + src[b + c] * m1) >> 8;
+      }
+    }
+    pixels = tmp;
+    w = dw;
+  }
+  if (dh !== sh) {
+    const out = new Uint8ClampedArray(w * dh * 4), row = w * 4;
+    for (let y = 0; y < dh; y++) {
+      const i0 = Math.floor((y * (sh - 1)) / dh), m1 = Math.floor((256 * ((y * (sh - 1)) % dh)) / dh), m0 = 256 - m1;
+      const a = i0 * row, b = Math.min(i0 + 1, sh - 1) * row, o = y * row;
+      for (let x = 0; x < row; x++) out[o + x] = (pixels[a + x] * m0 + pixels[b + x] * m1) >> 8;
+    }
+    pixels = out;
+  }
+  return pixels;
+}
+/** 화면 가장자리에서 조여 오는 붉은 어둠 */
+function vignettePixels() {
+  const small = new Uint8ClampedArray(64 * 36 * 4);
+  for (let x = 0; x < 64; x++) {
+    for (let y = 0; y < 36; y++) {
+      const far = Math.hypot((x - 31.5) / 32, (y - 17.5) / 18);
+      const color = mix(BLACK, [150, 6, 4], Math.min(1, Math.max(0, far - 0.62) / 0.7) ** 1.5);
+      small.set([...color, 255], (y * 64 + x) * 4);
+    }
+  }
+  return smoothExpand(small, 64, 36, SIZE[0], SIZE[1]);
+}
+function makeVignette() {
+  return canvasFrom(vignettePixels(), SIZE[0], SIZE[1]);
+}
+function makeScanlines() {
+  const canvas = makeCanvas(...SIZE), ctx = pen(canvas);
+  ctx.fillStyle = `rgba(0,0,0,${34 / 255})`;
+  for (let y = 0; y < SIZE[1]; y += 2) ctx.fillRect(0, y, SIZE[0], 1);
+  return canvas;
+}
+
+class Painter {
+  constructor(images) {
+    this.canvas = makeCanvas(...SIZE);
+    this.ctx = pen(this.canvas);
+    this._texts = new Map();
+    this._glyphs = new Map();
+    this._boxes = new Map();
+    this._weak = new Map();
+    this._buffers = {};
+    this._measure = pen(makeCanvas(4, 4));
+    const sheet = makeCanvas(64, 32);
+    this._sheet = { canvas: sheet, ctx: pen(sheet, { willReadFrequently: true }) };
+    this._mood = 0;                      // 방이 붉어진 정도 (천천히 따라간다)
+    this._slide = 0;                     // 확률판이 나온 정도
+    this._lastClock = 0;
+    this.room = images.room;
+    this.board = images.odds_board;
+    this.grain = images.grain;
+    this.ball = images.lever_ball;
+    this.buttons = { [A.PULL]: images.button_pull, [A.STOP]: images.button_stop };
+    const files = CFG.SYMBOLS.map(symbol => symbol[2]);
+    this.symbols = {};
+    files.forEach((name, i) => { this.symbols[i] = images[name]; });
+    this.symbols[SIX] = images.six;
+    this.small = files.map(name => images[`${name}_small`]);
+    this.blurred = {};
+    this.dimmed = {};
+    for (const key of Object.keys(this.symbols)) {
+      this.blurred[key] = blurred(this.symbols[key]);
+      this.dimmed[key] = dimmed(this.symbols[key], 70);
+    }
+    this._buttonLight = new Map();
+    this.candleGlow = radial(46, [92, 48, 14]);
+    this.winGlow = radial(150, [96, 62, 16]);
+    this.sixGlow = radial(190, [130, 8, 4]);
+    this.edge = makeEdge();
+    this.vignette = makeVignette();
+    this.scanlines = makeScanlines();
+    this.panel = makeCanvas(this.board.width, this.board.height);
+    this.panelPen = pen(this.panel);
+    this._big = this._bright = this._scary = this._flashy = false;
+    this._leverPos = 0;                  // 화면 속 레버가 실제 봉을 부드럽게 따라간다
+  }
+
+  // ================================================================ 공개
+  draw(app, screen) {
+    const dt = Math.max(0, Math.min(0.1, app.clock - this._lastClock));
+    this._lastClock = app.clock;
+    this._mood += (app.danger - this._mood) * Math.min(1, dt * 3);
+    this._slide += ((app.oddsOpen ? 1 : 0) - this._slide) * Math.min(1, dt * 14);
+    this._leverPos += ((app.lever.position || 0) - this._leverPos) * Math.min(1, dt * 25);
+    [this._big, this._bright, this._scary, this._flashy] = ["big_text", "bright", "scary", "flashy"].map(key => app.options.isOn(key));
+
+    this._room(app);
+    this._paper(app);
+    this._monitor(app);
+    this._coins(app);
+    this._lamps(app);
+    this._reels(app);
+    this._frame(app);
+    this._message(app);
+    this._buttons(app);
+    this._lever(app);
+    this._effects(app);
+    if (app.state === ATTRACT) this._attract(app);
+    else if (app.state === RESULT) {
+      if (app.result.isSix) this._gameOver(app);
+      else this._prize(app);
+    }
+    this._odds(app);
+    if (app.showStats) this._stats(app);
+    if (app.menuOpen) this._menu(app);
+    const warning = app.records.warning || LEVER_TEXT[app.leverTrouble] || "";
+    if (warning) this._text(warning, RED, [320, 354], { shadow: BLACK, fit: SIZE[0] - 20 });
+    else if (app.notice) this._text(app.notice.text, AMBER, [320, 354], { shadow: BLACK, fit: SIZE[0] - 20 });
+    if (this._bright) this._brighten();
+    if (!this._big) {                    // 또렷하게 볼 때는 줄무늬와 잡티를 뺀다
+      this.ctx.drawImage(this.scanlines, 0, 0);
+      this._film(app);
+    }
+    if (screen) this._present(app, screen);
+  }
+
+  /** 창의 점을 640x360 그림판의 점으로 */
+  point(pos, windowSize) {
+    const [scale, left, top] = Painter.fit(windowSize);
+    return [(pos[0] - left) / scale, (pos[1] - top) / scale];
+  }
+
+  /** 설정 화면에서 누른 [줄 번호, 동작]. 왼쪽 화살표 쪽을 누르면 이전 값으로 */
+  menuAt(app, pos, windowSize) {
+    const [x, y] = this.point(pos, windowSize);
+    if (!MENU_PANEL.contains(x, y)) return [null, A.CLOSE];
+    if (MENU_HEAD.contains(x, y)) return [null, A.ODDS];
+    const row = Math.floor((y - MENU_ROWS.y) / MENU_STEP);
+    if (!MENU_ROWS.contains(x, y) || row >= app.menuCount) return [null, null];
+    return [row, MENU_VALUE_X - 8 < x && x < MENU_VALUE_X + 18 ? A.LEFT : A.RIGHT];
+  }
+
+  /** 대기 화면에서 누른 배팅 번호. 배팅이 아닌 곳이면 null */
+  betAt(app, pos, windowSize) {
+    if (app.state !== ATTRACT || app.oddsOpen) return null;
+    const [x, y] = this.point(pos, windowSize);
+    const i = BET_BOXES.findIndex(box => box.contains(x, y));
+    return i < 0 ? null : i;
+  }
+
+  /** 마우스나 터치로 누른 곳의 동작 */
+  buttonAt(app, pos, windowSize) {
+    const [x, y] = this.point(pos, windowSize);
+    if (app.state === ATTRACT && MENU_BUTTON.contains(x, y)) return A.MENU;
+    if (app.oddsOpen && ODDS_PANEL.contains(x, y)) return A.ODDS;
+    for (const [rect, action] of [[PULL_BUTTON, A.PULL], [LEVER_AREA, A.PULL], [STOP_BUTTON, A.STOP], [ODDS_BUTTON, A.ODDS]]) {
+      if (rect.contains(x, y)) return action;
+    }
+    return null;
+  }
+
+  // ================================================================ 도구
+  static fit(windowSize) {
+    const scale = Math.max(0.05, Math.min(windowSize[0] / SIZE[0], windowSize[1] / SIZE[1]));
+    return [scale, (windowSize[0] - SIZE[0] * scale) / 2, (windowSize[1] - SIZE[1] * scale) / 2];
+  }
+
+  /**
+   * 글꼴의 위·아래 높이를 pygame(SDL_ttf)처럼 계산한다.
+   * 브라우저는 반올림하고(굴림 12px: 위 10) SDL_ttf는 올림을 해서(위 11) 그대로 쓰면 글자가 1픽셀 위로 간다.
+   * 아주 큰 크기에서 재면 글꼴 파일에 적힌 비율이 그대로 나온다.
+   */
+  _fontBox(size) {
+    let box = this._boxes.get(size);
+    if (box) return box;
+    if (!this._unit) {
+      this._measure.font = `2048px ${FONT}`;
+      const m = this._measure.measureText("가");
+      this._unit = m.fontBoundingBoxAscent === undefined ? [0.86, 0.14]
+        : [m.fontBoundingBoxAscent / 2048, m.fontBoundingBoxDescent / 2048];
+    }
+    const [up, down] = this._unit;
+    const ceil26 = value => Math.ceil(Math.round(value * size * 64) / 64);   // FreeType 26.6 고정소수점 올림
+    box = { ascent: ceil26(up), height: ceil26(up + down) };
+    this._boxes.set(size, box);
+    return box;
+  }
+
+  /** 글자 모양(흰색, 투명 아니면 불투명). 픽셀 글꼴처럼 가장자리를 흐리지 않는다 */
+  _mask(text, size) {
+    const key = `${size}\u0001${text}`;
+    let mask = this._glyphs.get(key);
+    if (mask) return mask;
+    if (this._glyphs.size > 800) this._glyphs.clear();
+    const font = `${size}px ${FONT}`;
+    const box = this._fontBox(size);
+    this._measure.font = font;
+    const m = this._measure.measureText(text);
+    // SDL_ttf: 그림 크기는 (글자 간격의 합과 글자 그림의 오른쪽 끝 중 큰 것) × (글꼴 높이와 글자 그림의 아래 끝 중 큰 것).
+    // 글자 그림이 왼쪽이나 위로 삐져나오면 그만큼 그림이 커지고 글자가 밀린다.
+    const left = Math.ceil(m.actualBoundingBoxLeft ?? 0), right = Math.ceil(m.actualBoundingBoxRight ?? m.width);
+    const above = Math.ceil(m.actualBoundingBoxAscent ?? box.ascent), below = Math.ceil(m.actualBoundingBoxDescent ?? 0);
+    const x0 = Math.max(0, left), y0 = Math.max(0, above - box.ascent);
+    const width = x0 + Math.max(Math.round(m.width), right);
+    const height = y0 + Math.max(box.height, box.ascent + below);
+    const w = Math.max(1, width), h = Math.max(1, height);
+    const sheet = this._sheet;                    // 글자를 써 보는 종이 (그래픽 카드가 아니라 메모리에 있다)
+    if (sheet.canvas.width < w || sheet.canvas.height < h) {
+      sheet.canvas.width = Math.max(sheet.canvas.width, w);
+      sheet.canvas.height = Math.max(sheet.canvas.height, h);
+    }
+    const ctx = sheet.ctx;
+    ctx.clearRect(0, 0, w, h);
+    ctx.font = font;
+    ctx.fillStyle = "#fff";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText(text, x0, y0 + box.ascent);
+    const data = ctx.getImageData(0, 0, w, h).data, bits = new Uint8Array(w * h);
+    for (let i = 0; i < bits.length; i++) bits[i] = data[i * 4 + 3] >= 100 ? 1 : 0;
+    mask = { width: w, height: h, bits };
+    this._glyphs.set(key, mask);
+    return mask;
+  }
+
+  _textImage(text, color, size, zoom, bold) {
+    const key = `${text}\u0001${color}\u0001${size}\u0001${zoom}\u0001${bold}`;
+    let image = this._texts.get(key);
+    if (image) return image;
+    if (this._texts.size > 600) this._texts.clear();
+    const { width: mw, height: h, bits } = this._mask(text, size);
+    const w = mw + (bold ? 1 : 0);                // 굵게: 한 칸 옆에 한 번 더 찍는다 (pygame 버전과 같다)
+    let pixels = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const on = (x < mw && bits[y * mw + x]) || (bold && x > 0 && bits[y * mw + x - 1]);
+        if (!on) continue;
+        const o = (y * w + x) * 4;
+        pixels[o] = color[0];
+        pixels[o + 1] = color[1];
+        pixels[o + 2] = color[2];
+        pixels[o + 3] = 255;
+      }
+    }
+    let [iw, ih] = [w, h];
+    if (zoom !== 1) {
+      [iw, ih] = [Math.max(1, pyRound(w * zoom)), Math.max(1, pyRound(h * zoom))];
+      pixels = nearestPixels(pixels, w, h, iw, ih);
+    }
+    image = canvasFrom(pixels, iw, ih);
+    this._texts.set(key, image);
+    return image;
+  }
+
+  /** fit을 주면 그 너비를 넘지 않게 글자를 줄인다. grow=false면 큰 글자 설정에서도 키우지 않는다 */
+  _text(text, color, pos, { anchor = "center", size = 12, zoom = 1, bold = false, shadow = null, target = null,
+                            fit = null, grow = true } = {}) {
+    if (!text) return;
+    const ctx = target || this.ctx;
+    if (this._big && fit) {              // 자리가 있을 때만 커지고 없으면 아래에서 도로 줄어든다
+      if (size === 12 && grow) { size = 16; bold = true; }
+      if (same(color, DIM)) color = [205, 184, 164];
+    }
+    let image = this._textImage(text, color, size, zoom, bold);
+    while (fit && image.width > fit && (zoom > 1 || size > 12 || (bold && size === 12))) {
+      if (zoom > 1) zoom = Math.max(1, zoom - 0.5);
+      else if (size > 16) size = 16;
+      else { size = 12; bold = false; }
+      image = this._textImage(text, color, size, zoom, bold);
+    }
+    if (fit && image.width > fit) {      // 가장 작은 글자로도 넘치면 눌러 담는다
+      zoom = zoom * fit / image.width;
+      image = this._textImage(text, color, size, zoom, bold);
+    }
+    const px = pgRound(pos[0]), py = pgRound(pos[1]);
+    const x = anchor === "midleft" ? px : anchor === "midright" ? px - image.width : px - Math.floor(image.width / 2);
+    const y = py - Math.floor(image.height / 2);
+    if (shadow) {
+      const reach = Math.max(1, pyRound(zoom));
+      const dark = this._textImage(text, shadow, size, zoom, bold);
+      for (const [dx, dy] of [[-reach, 0], [reach, 0], [0, -reach], [0, reach], [reach, reach]]) ctx.drawImage(dark, x + dx, y + dy);
+    }
+    ctx.drawImage(image, x, y);
+  }
+
+  /** 지금 고른 말투로 글자를 꺼내는 함수 */
+  _words(app) { return (name, values = {}) => app.options.word(name, app.lever.connected, values); }
+
+  /** 빛을 더한다 (pygame: 세기가 0.99보다 작으면 빛을 (색 × v + 255) >> 8 로 어둡게 한 뒤 더하기) */
+  _add(light, center, strength = 1) {
+    if (strength <= 0) return;
+    const image = strength < 0.99 ? this._weaker(light, pyRound(255 * strength)) : light;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(image, pgRound(center[0]) - Math.floor(light.width / 2), pgRound(center[1]) - Math.floor(light.height / 2));
+    ctx.restore();
+  }
+  /** 빛 그림을 v/256 밝기로 (빛마다 그림판 하나를 다시 쓴다) */
+  _weaker(light, v) {
+    let slot = this._weak.get(light);
+    if (!slot) {
+      const canvas = makeCanvas(light.width, light.height), ctx = pen(canvas);
+      slot = { canvas, ctx, image: ctx.createImageData(canvas.width, canvas.height), level: -1 };
+      this._weak.set(light, slot);
+    }
+    if (slot.level !== v) {
+      const from = pixelsOf(light).data, to = slot.image.data;
+      for (let i = 0; i < to.length; i += 4) {
+        to[i] = (from[i] * v + 255) >> 8;
+        to[i + 1] = (from[i + 1] * v + 255) >> 8;
+        to[i + 2] = (from[i + 2] * v + 255) >> 8;
+        to[i + 3] = 255;
+      }
+      slot.ctx.putImageData(slot.image, 0, 0);
+      slot.level = v;
+    }
+    return slot.canvas;
+  }
+  _shade(alpha, rect = null, color = BLACK, ctx = this.ctx) {
+    ctx.fillStyle = rgba(color, alpha / 255);
+    if (rect) ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    else ctx.fillRect(0, 0, SIZE[0], SIZE[1]);
+  }
+  /** 색을 곱한다 (어둡게, 물들이기) */
+  _multiply(color, rect = null) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.globalCompositeOperation = "multiply";
+    ctx.fillStyle = css(color);
+    if (rect) ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    else ctx.fillRect(0, 0, SIZE[0], SIZE[1]);
+    ctx.restore();
+  }
+  /** 색을 더한다 (번쩍임) */
+  _lighten(color, x, y, w, h) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.fillStyle = css(color);
+    ctx.fillRect(x, y, w, h);
+    ctx.restore();
+  }
+  _box(color, x, y, w, h, ctx = this.ctx) {
+    ctx.fillStyle = css(color);
+    ctx.fillRect(x, y, w, h);
+  }
+  /** 픽셀 도형 함수에 칠할 색과 그림판을 넘긴다 */
+  _shape(color, draw, ctx = this.ctx) {
+    ctx.fillStyle = css(color);
+    draw((x, y, w, h) => ctx.fillRect(x, y, w, h));
+  }
+  /** 테두리만 있는 네모. 두께만큼 안쪽으로 그린다. radius를 주면 모서리가 둥글다 */
+  _outline(color, rect, width = 1, radius = 0) {
+    this._shape(color, fill => rasterRoundRect(fill, rect, width, radius));
+  }
+  /** 픽셀로 그린 동그라미 */
+  _circle(color, cx, cy, r) {
+    this._shape(color, fill => rasterCircle(fill, cx, cy, r));
+  }
+  _line(color, from, to, width) {
+    this._shape(color, fill => rasterLine(fill, from[0], from[1], to[0], to[1], width));
+  }
+  _polygon(color, points, ctx = this.ctx) {
+    this._shape(color, fill => rasterPolygon(fill, points), ctx);
+  }
+  /** 밝기를 바꾼 버튼 그림 (자주 쓰는 밝기는 기억해 둔다) */
+  _light(action, level) {
+    const key = `${action}${level}`;
+    if (!this._buttonLight.has(key)) this._buttonLight.set(key, dimmed(this.buttons[action], level));
+    return this._buttonLight.get(key);
+  }
+  /** 매번 새로 만들지 않고 다시 쓰는 그림판 */
+  _buffer(name, w, h) {
+    const buffer = this._buffers[name];
+    if (buffer && buffer.width === w && buffer.height === h) return buffer;
+    this._buffers[name] = makeCanvas(w, h);
+    return this._buffers[name];
+  }
+
+  // ================================================================ 방
+  _room(app) {
+    const t = app.clock, ctx = this.ctx;
+    ctx.drawImage(this.room, 0, 0);
+    // 전등이 가끔 깜빡이고, 위험할수록 자주 깜빡이며 방이 붉어진다
+    let power = 0.95 + 0.05 * Math.sin(t * 2.1) * Math.sin(t * 5.3);
+    const often = this._scary ? 1.2 : 0.7;
+    if (Math.sin(t * 0.9) + Math.sin(t * 2.3) > 1.8 - often * this._mood) power *= 0.72 + 0.28 * (Math.floor(t * 22) % 2);
+    let red = this._mood;
+    if (this._scary) {
+      red = Math.min(1, 0.2 + red * 1.1);
+      power *= 0.86;
+    }
+    this._multiply([power, power * (1 - 0.5 * red), power * (1 - 0.58 * red)].map(v => pyRound(255 * v)));
+
+    // 위험해지면 어둠 속에서 눈이 하나씩 떠진다
+    const eyes = this._scary ? [...EYES, ...MORE_EYES] : EYES;
+    eyes.forEach(([x, y], i) => {
+      if (red * eyes.length > i + 0.5 && Math.sin(t * 1.3 + i * 2.1) > -0.93) {
+        for (const dx of [0, 7]) {
+          this._box([255, 40, 24], x + dx, y, 3, 2);
+          this._box([255, 190, 90], x + dx + 1, y, 1, 1);
+        }
+      }
+    });
+    if (this._scary) {                   // 심장 박동처럼 가장자리가 조여 온다
+      const beat = Math.max(0, Math.sin(t * (3 + 3 * this._mood))) ** 3;
+      this._add(this.vignette, [320, 180], Math.min(1, 0.25 + 0.45 * this._mood + 0.3 * beat * this._mood));
+    }
+    CANDLES.forEach(([x, y, size], i) => {
+      const sway = Math.sin(t * 7 + i * 2) * 0.8 + Math.sin(t * 13 + i) * 0.5;
+      const tall = (8 + 2 * Math.sin(t * 9 + i * 3)) * size;
+      this._add(this.candleGlow, [x, y - 4], 0.75 + 0.2 * Math.sin(t * 8 + i * 1.7));
+      this._polygon(ORANGE, [[x - 3 * size, y - 1], [x + sway, y - tall], [x + 3 * size, y - 1]]);
+      this._polygon([255, 236, 150], [[x - 1, y], [x + sway * 0.5, y - tall * 0.6], [x + 1, y]]);
+    });
+  }
+
+  // ================================================================ 배수표와 보상표
+  _paper(app) {
+    this._text(TEXTS.PAYTABLE_TITLE, INK, [86, 78], { size: 16, bold: true, fit: 130 });
+    this._box(INK, 24, 90, 125, 1);
+    const bet = app.game ? app.game.bet : app.bet;
+    const rows = new Map();
+    for (const kind of Object.keys(CFG.MULTIPLIERS)) {
+      const multiplier = bet.multiplier(kind);
+      if (!rows.has(multiplier)) rows.set(multiplier, []);
+      rows.get(multiplier).push(kind);
+    }
+    let y = 106;
+    for (const [multiplier, kinds] of rows) {
+      kinds.forEach((kind, i) => this._shapeIcon(kind, 24 + i * 28, y));
+      this._text("×" + number(multiplier), DARK_RED, [146, y], { anchor: "midright", size: 16, bold: true });
+      y += 26;
+    }
+    this._shapeIcon("jackpot", 24, y);
+    this._text(fill(TEXTS.PAYTABLE_JACKPOT, { 최고코인: CFG.MAX_COINS }), DARK_RED, [146, y],
+               { anchor: "midright", size: 16, bold: true, fit: 92 });
+    y += 22;
+    this._text(fill(TEXTS.PAYTABLE_BONUS, { 그림: CFG.BONUS_SYMBOL, 배수: number(CFG.BONUS_MULTIPLIER) }), INK, [85, y], { fit: 142 });
+    this._text(TEXTS.PAYTABLE_COMBO, DARK_RED, [85, y + 14], { fit: 142 });
+    this._box([40, 22, 16], ODDS_BUTTON.x, ODDS_BUTTON.y, ODDS_BUTTON.w, ODDS_BUTTON.h);
+    this._outline([150, 84, 50], ODDS_BUTTON);
+    this._text(TEXTS.ODDS_BUTTON, AMBER, ODDS_BUTTON.center, { fit: ODDS_BUTTON.w - 6 });
+  }
+
+  _shapeIcon(kind, x, y) {
+    let cells;
+    if (kind === "jackpot") cells = ALL_CELLS;
+    else {
+      const shapes = SHAPES.filter(shape => shape.kind === kind);
+      cells = shapes[{ line3: 1, column: 2 }[kind] ?? 0].cells;
+      if (["line3", "line4", "line5"].includes(kind)) cells = cells.map(([, c]) => [1, c]);
+    }
+    const keys = new Set(cells.map(cellKey));
+    for (const [r, c] of ALL_CELLS) {
+      this._box(keys.has(cellKey([r, c])) ? DARK_RED : [140, 112, 74], x + c * 5, y - 7 + r * 5, 4, 4);
+    }
+  }
+
+  _monitor(app) {
+    const box = MONITOR;
+    const coins = app.game ? app.shownCoins : 0;
+    const current = rewards.tierFor(coins);
+    this._text(TEXTS.REWARD_TITLE, PHOSPHOR_DIM, [box.centerx, box.y + 12], { fit: box.w - 8 });
+    let y = box.y + 34;
+    for (const [need, name] of [...CFG.REWARD_TIERS].reverse()) {
+      const active = name === current;
+      if (active) this._box(PHOSPHOR, box.x + 5, y - 10, box.w - 10, 20);
+      const color = active ? [6, 30, 12] : PHOSPHOR;
+      this._text(name, color, [box.x + 11, y], { anchor: "midleft", size: 16, bold: true });
+      this._text(String(need), color, [box.right - 11, y], { anchor: "midright", size: 16, bold: true });
+      y += 23;
+    }
+    const sweep = box.y + Math.floor(app.clock * 34) % box.h;
+    this._shade(26, new Rect(box.x, sweep, box.w, Math.min(7, box.bottom - sweep)), PHOSPHOR);
+  }
+
+  // ================================================================ 기계
+  _coins(app) {
+    let color = ORANGE;
+    const text = String(app.shownCoins);
+    if (app.state === REVEAL && app.result.isSix) color = RED;
+    else if (app.state === REVEAL && app.result.win) color = Math.floor(app.time * 14) % 2 ? AMBER : [255, 240, 190];
+    this._text(TEXTS.COIN_LABEL, mix(BLACK, color, 0.75), [COIN_BOX.x + 12, COIN_BOX.centery],
+               { anchor: "midleft", size: 16, bold: true, fit: 96 });
+    const width = 20, gap = 8;
+    let x = COIN_BOX.right - 14 - 3 * width - 2 * gap;
+    for (const digit of text.padStart(3)) {
+      this._digit(digit, x, COIN_BOX.y + 5, width, 30, color);
+      x += width + gap;
+    }
+  }
+
+  _digit(digit, x, y, w, h, color) {
+    const t = 4, half = Math.floor(h / 2);
+    const bars = { a: [x + 2, y, w - 4, t], g: [x + 2, y + half - 2, w - 4, t], d: [x + 2, y + h - t, w - 4, t],
+                   f: [x, y + 2, t, half - 3], b: [x + w - t, y + 2, t, half - 3],
+                   e: [x, y + half + 1, t, half - 3], c: [x + w - t, y + half + 1, t, half - 3] };
+    const lit = SEGMENTS[digit] || "";
+    for (const [name, rect] of Object.entries(bars)) this._box(lit.includes(name) ? color : mix(BLACK, color, 0.09), ...rect);
+  }
+
+  /** 돌린 횟수를 세는 전구. 666 확률이 높을수록 붉다 */
+  _lamps(app) {
+    const spins = app.game ? app.game.spins : 0;
+    const gap = 232 / CFG.MAX_SPINS;
+    const risks = (app.game ? app.game.bet : app.bet).riskTable();
+    risks.forEach((risk, i) => {
+      const color = risk === 0 ? GREEN : mix([255, 190, 50], [255, 20, 10], risk / CFG.RISK_MAX);
+      const isNext = app.state === DECIDE && i === spins;
+      const lit = i < spins || (isNext && Math.floor(app.clock * 4) % 2) ||
+        (app.state === ATTRACT && Math.floor(app.clock * 10) % CFG.MAX_SPINS === i);
+      const center = [pyRound(204 + gap * (i + 0.5)), 60];
+      this._circle([14, 5, 4], center[0], center[1], 4);
+      this._circle(lit ? color : mix(BLACK, color, 0.22), center[0], center[1], 3);
+      if (lit) this._box(WHITE, center[0] - 1, center[1] - 1, 1, 1);
+    });
+  }
+
+  _reels(app) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(GRID.x, GRID.y, GRID.w, GRID.h);
+    ctx.clip();
+    this._box([9, 5, 7], GRID.x, GRID.y, GRID.w, GRID.h);
+    if (app.state === SPIN) this._movingReels(app);
+    else if (app.state === ATTRACT) this._driftingReels(app);
+    else this._stillReels(app);
+    ctx.drawImage(this.edge, GRID.x, GRID.y);
+    // 릴 사이의 가는 세로줄
+    for (let col = 1; col < COLS; col++) this._box([116, 52, 14], GRID.x + col * CELL_W, GRID.y, 1, GRID.h);
+    ctx.restore();
+  }
+
+  _put(image, col, y) {
+    const cx = GRID.x + col * CELL_W + Math.floor(CELL_W / 2);
+    this.ctx.drawImage(image, cx - Math.floor(image.width / 2), pyRound(y) - Math.floor(image.height / 2));
+  }
+
+  /** scroll칸만큼 내려온 그림 띠 */
+  _strip(col, scroll, symbolAt, images) {
+    const first = Math.floor(-scroll) - 1;
+    for (let index = first; index < first + ROWS + 3; index++) {
+      this._put(images[symbolAt(index)], col, GRID.y + (index + scroll + 0.5) * CELL_H);
+    }
+  }
+
+  _movingReels(app) {
+    const reels = app.reels;
+    for (let col = 0; col < COLS; col++) {
+      const images = reels.isFast(col, app.time) ? this.blurred : this.symbols;
+      this._strip(col, reels.scroll(col, app.time), i => reels.symbol(col, i), images);
+      const since = app.time - reels.stopTimes[col];
+      if (since >= 0 && since < 0.14) {  // 덜컥 멈추는 순간 번쩍
+        const v = pyRound(70 * (1 - since / 0.14));
+        this._lighten([v, pyRound(v * 0.6), pyRound(v * 0.25)], GRID.x + col * CELL_W, GRID.y, CELL_W, GRID.h);
+      }
+    }
+  }
+
+  _driftingReels(app) {
+    const count = SYMBOL_NAMES.length;
+    for (let col = 0; col < COLS; col++) {
+      const speed = 0.5 + 0.17 * (col * 2 % 5);
+      this._strip(col, app.clock * speed, i => pyMod(i * 3 + col * 2 + Math.floor(i / count), count), this.dimmed);
+    }
+  }
+
+  _stillReels(app) {
+    const win = app.result.win;
+    const lines = win ? win.lines.slice(0, app.popped) : [];
+    const cells = new Set(lines.flatMap(line => line.cells.map(cellKey)));       // 지금까지 터진 칸
+    let fresh = new Set(), swell = 1;
+    if (lines.length && app.state === REVEAL && app.popAge < 0.22) {
+      fresh = new Set(lines[lines.length - 1].cells.map(cellKey));
+      swell = 1 + 0.45 * (1 - app.popAge / 0.22);
+    }
+    for (let r = 0; r < ROWS; r++) {
+      for (let col = 0; col < COLS; col++) {
+        const symbol = app.grid[r][col], key = r * COLS + col;
+        const y = GRID.y + (r + 0.5) * CELL_H;
+        if (app.state === RESULT) this._put(this.dimmed[symbol], col, y);
+        else if (fresh.has(key)) {           // 방금 터진 그림은 커졌다 돌아온다
+          const image = this.symbols[symbol];
+          this._put(scaleNearest(image, pyRound(image.width * swell), pyRound(image.height * swell)), col, y);
+        } else if (cells.has(key)) this._put(this.symbols[symbol], col, y - 3 * Math.abs(Math.sin(app.clock * 7 + col * 0.6)));
+        else if (win || (app.result.isSix && symbol !== SIX)) this._put(this.dimmed[symbol], col, y);
+        else if (symbol === SIX) this._put(this.symbols[symbol], col, y + [-1, 0, 1][Math.floor(Math.random() * 3)]);
+        else this._put(this.symbols[symbol], col, y);
+      }
+    }
+    if (win && !win.isJackpot && (app.state === REVEAL || app.state === DECIDE)) {
+      lines.forEach((line, i) => this._winLine(line, LINE_COLORS[i % LINE_COLORS.length], Math.floor(app.clock * 8) % 2));
+    }
+    if (fresh.size) {                        // 터지는 순간 칸이 번쩍인다
+      const v = pyRound(150 * (1 - app.popAge / 0.22));
+      for (const key of fresh) {
+        const r = Math.floor(key / COLS), c = key % COLS;
+        this._lighten([v, pyRound(v * 0.8), pyRound(v * 0.5)], GRID.x + c * CELL_W, GRID.y + r * CELL_H, CELL_W, CELL_H);
+      }
+    }
+  }
+
+  /** 맞은 그림을 잇는 네온 선. 그림을 가리지 않게 가로는 아래쪽, 세로는 오른쪽으로 지나간다 */
+  _winLine(line, color, flash) {
+    const cells = [...line.cells].sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+    let points;
+    if (line.kind === "column") {
+      const x = GRID.x + cells[0][1] * CELL_W + CELL_W - 4;
+      points = [[x, GRID.y + 6], [x, GRID.bottom - 6]];
+    } else {
+      points = cells.map(([r, c]) => [GRID.x + c * CELL_W + Math.floor(CELL_W / 2), GRID.y + r * CELL_H + Math.floor(CELL_H / 2) + 22]);
+      points = [[points[0][0] - 18, points[0][1]], ...points, [points[points.length - 1][0] + 18, points[points.length - 1][1]]];
+    }
+    for (const [width, stroke] of [[4, mix(BLACK, color, 0.4)], [2, flash ? mix(color, WHITE, 0.6) : color]]) {
+      for (let i = 1; i < points.length; i++) this._line(stroke, points[i - 1], points[i], width);
+    }
+  }
+
+  _frame(app) {
+    let color = ORANGE;
+    if ((app.state === REVEAL || app.state === DECIDE) && app.result.win) color = Math.floor(app.clock * 6) % 2 ? AMBER : ORANGE;
+    const waitingThirdSix = app.state === SPIN && app.result.isSix && app.stoppedReels >= 3;
+    if (waitingThirdSix || ((app.state === REVEAL || app.state === RESULT) && app.result.isSix)) {
+      color = Math.floor(app.clock * 12) % 2 ? RED : DARK_RED;
+    }
+    const box = GRID.inflate(8, 8);
+    this._outline(mix(BLACK, color, 0.35), box.inflate(2, 2), 1, 5);
+    this._outline(color, box, 2, 4);
+  }
+
+  _message(app) {
+    const spread = this._big ? 2 : 0;
+    const x = MESSAGE_BOX.centerx, top = MESSAGE_BOX.y + 13 - spread, bottom = MESSAGE_BOX.y + 31 + spread;
+    const wide = MESSAGE_BOX.w - 10;
+    const word = this._words(app);
+    const big = (text, color, y = MESSAGE_BOX.centery) =>
+      this._text(text, color, [x, y], { size: this._big ? 20 : 16, bold: true, fit: wide });
+    const small = (text, color) => this._text(text, color, [x, bottom], { fit: wide });
+
+    if (app.state === ATTRACT) {
+      if (Math.floor(app.clock * 1.7) % 3) big(word("PRESS_START"), GREEN, top);
+      if (!app.lastRecord || Math.floor(app.clock / 4) % 2) small(word("TAGLINE"), DIM);
+      else {
+        const r = app.lastRecord;
+        small(fill(TEXTS.LAST_GUEST, { 번호: String(r.number).padStart(3, "0"), 코인: r.coins, 등급: r.tier }), DIM);
+      }
+    } else if (app.state === SPIN) {
+      const count = 1 + Math.floor(app.time * 5) % Math.max(1, TEXTS.SPINNING.length);
+      big(TEXTS.SPINNING.slice(0, count), ORANGE);
+    } else if (app.state === REVEAL) {
+      const result = app.result;
+      if (result.isSix) big(word("SIX_MESSAGE"), RED);
+      else if (result.win === null) big(word("MISS"), DIM);
+      else if (result.win.isJackpot) big(word("JACKPOT"), AMBER);
+      else if (result.win.lines.length > 1 && app.time < app.popTimes[app.popTimes.length - 1] + 0.4) {
+        // 터지는 동안은 줄 이름을 하나씩, 다 터지면 합친 이름을 보여준다
+        const i = Math.max(0, app.popped - 1);
+        big(TEXTS.SHAPES[result.win.lines[i].kind], LINE_COLORS[i % LINE_COLORS.length]);
+      } else big(word("WIN", { 모양: result.win.label }), AMBER);
+    } else if (app.state === DECIDE) {
+      const risk = app.game.nextRisk;
+      if (risk > 0) big(word("NEXT_RISK", { 확률: pct(risk) }), RED, top);
+      else big(word("NEXT_SAFE"), GREEN, top);
+      const left = Math.ceil(CFG.DECIDE_TIMEOUT - app.time);
+      const goal = rewards.nextTier(app.game.coins);
+      if (left <= 10) small(word("AUTO_STOP", { 초: left }), WHITE);
+      else if (goal) small(word("TO_NEXT_TIER", { 등급: goal[0], 코인: goal[1] }), WHITE);
+    } else if (app.state === RESULT) {
+      if (app.result.isSix) {
+        if (app.canLeaveResult && Math.floor(app.clock * 2) % 3) big(word("PRESS_RESTART"), GREEN);
+      } else {
+        big(fill(TEXTS.RESULT_NUMBER, { 번호: String(app.lastRecord.number).padStart(3, "0"), 배팅: app.lastRecord.bet }), AMBER, top);
+        small(word("RESULT_GUIDE"), WHITE);
+      }
+    }
+  }
+
+  _buttons(app) {
+    const word = this._words(app);
+    const keys = ["당기기", "멈추기"].map(name => app.options.control(name, app.lever.connected));
+    let pull = null, stop = null;
+    if (app.state === ATTRACT) [pull, stop] = [word("BUTTON_START"), word("BUTTON_BET")];
+    else if (app.state === DECIDE) [pull, stop] = [word("BUTTON_AGAIN"), word("BUTTON_STOP")];
+    else if (app.canLeaveResult) {
+      [pull, stop] = app.result.isSix ? [word("BUTTON_RESTART"), word("BUTTON_HOME")] : [word("BUTTON_HOME"), null];
+    }
+    for (const [rect, action, label, key] of [[PULL_BUTTON, A.PULL, pull, keys[0]], [STOP_BUTTON, A.STOP, stop, keys[1]]]) {
+      if (label === null) {              // 지금 누를 수 없는 버튼은 눌린 채 꺼져 있다
+        this.ctx.drawImage(this._light(action, 64), rect.x, rect.y + 4);
+        continue;
+      }
+      const glow = 225 + pyRound(30 * Math.sin(app.clock * 5));
+      this.ctx.drawImage(this._light(action, glow), rect.x, rect.y);
+      this._text(label, WHITE, [rect.centerx, rect.y + (key ? 13 : 20)],
+                 { size: this._big ? 20 : 16, bold: true, shadow: [40, 6, 6], fit: rect.w - 12 });
+      this._text(key, WHITE, [rect.centerx, rect.y + (this._big ? 31 : 28)], { shadow: [40, 6, 6], fit: rect.w - 12, grow: false });
+    }
+  }
+
+  _lever(app) {
+    let pulled = 0;
+    if (app.state === SPIN) {
+      const t = app.time;
+      pulled = t < 0.3 ? easeOut(t / 0.16) : 1 - easeOut((t - 0.3) / 0.6);
+    } else if (app.state === ATTRACT || app.state === DECIDE) {
+      pulled = 0.03 * (1 + Math.sin(app.clock * 3));
+    }
+    pulled = Math.max(pulled, this._leverPos);
+    const base = [483, 172];
+    const swing = Math.sin(pulled * Math.PI);
+    const ball = [498 + pyRound(10 * swing), 78 + pyRound(172 * pulled)];
+    for (const [width, color] of [[11, [24, 10, 8]], [8, [112, 92, 82]], [3, [196, 172, 150]]]) {
+      const shift = width === 3 ? -2 : 0;
+      this._line(color, [base[0] + shift, base[1]], [ball[0] + shift, ball[1]], width);
+    }
+    this._circle([24, 10, 8], base[0], base[1], 9);
+    this._circle([104, 84, 74], base[0], base[1], 7);
+    this._circle([176, 150, 128], base[0] - 2, base[1] - 2, 3);
+    const size = pyRound(40 * (1 + 0.28 * swing));
+    this.ctx.drawImage(scaleNearest(this.ball, size, size), ball[0] - Math.floor(size / 2), ball[1] - Math.floor(size / 2));
+  }
+
+  // ================================================================ 연출
+  _effects(app) {
+    if (app.state !== REVEAL) return;
+    const result = app.result, t = app.time;
+    if (result.isSix) {
+      this._add(this.sixGlow, GRID.center, Math.min(1, t * 3) * (0.8 + 0.2 * Math.sin(t * 30)));
+      if (this._scary) this._sixRush(t);
+      return;
+    }
+    if (result.win === null) return;
+    const win = result.win, popped = app.popped;
+    if (!popped) return;
+    const age = app.popAge;
+    const total = app.runningMultiplier(popped);
+    const power = win.isJackpot ? 12 : Math.min(12, total);
+    if (this._flashy) this._sunburst(age, power);
+    this._add(this.winGlow, GRID.center, Math.max(0, 1 - age / 0.9) * Math.min(1, 0.4 + power / 8));
+    for (let i = 0; i < popped; i++) {       // 줄마다 그 자리에서 코인이 터져 나온다
+      const since = t - app.popTimes[i], seed = app.game.spins * 50 + i;
+      const strength = win.isJackpot ? 12 : Math.min(12, app.runningMultiplier(i + 1));
+      const cells = win.lines[i].cells;
+      const middle = [GRID.x + (sum(cells.map(([, c]) => c)) / cells.length + 0.5) * CELL_W,
+                      GRID.y + (sum(cells.map(([r]) => r)) / cells.length + 0.5) * CELL_H];
+      const crowd = 1 / (1 + 0.25 * i);      // 줄이 많아도 코인이 화면을 덮지 않게
+      this._coinShower(since, pyRound((6 + strength * 6) * crowd * (this._flashy ? 2 : 1)), seed, middle);
+      if (this._flashy) this._coinRain(since, pyRound((8 + strength * 8) * crowd), seed);
+    }
+    // 쌓인 배수는 터질 때마다 튀어 오르며 조금씩 커진다
+    const pop = 1 + (popped === 1 ? 1.4 : 0.7) * Math.max(0, 1 - age / 0.16);
+    const more = popped < win.lines.length;  // 아직 터질 줄이 남았으면 그림을 가리지 않게 작게
+    let zoom = win.isJackpot ? 4 : more ? 2.5 : Math.min(4.5, 3 + 0.25 * (popped - 1));
+    let color = AMBER;
+    if (this._flashy) {                      // 배수가 클수록 글자도 커지고 색이 바뀐다
+      zoom = more ? zoom : Math.min(6, zoom * (1.2 + Math.min(0.6, power / 15)));
+      color = [AMBER, [255, 150, 220], [170, 255, 150]][Math.floor(t * 5) % 3];
+    }
+    const label = win.isJackpot ? TEXTS.JACKPOT_BIG : "×" + number(total);
+    // 맞은 그림을 덜 가리는 줄에 띄운다
+    const winCells = win.cells;
+    const rows = range(0, ROWS).map(row => [1, 2, 3].filter(c => winCells.has(row * COLS + c)).length);
+    const row = win.isJackpot ? 1 : [1, 2, 0].reduce((best, r) => (rows[r] < rows[best] ? r : best));
+    let y = GRID.y + pyRound((row + 0.5) * CELL_H);
+    if (more && rows[row] >= 2) y = GRID.bottom + 6;    // 빈 줄이 없으면 릴 아래쪽 테두리에 걸친다
+    this._text(label, color, [GRID.centerx, y], { size: 16, zoom: pyRound(zoom * pop * 4) / 4, bold: true,
+                                                  shadow: [150, 12, 90], fit: SIZE[0] - 40 });
+  }
+
+  /** 잠깐 깜깜해졌다가 6이 화면을 덮치듯 다가온다 */
+  _sixRush(t) {
+    if (t < 0.25) this._shade(235);
+    else if (t < 1.1) {
+      const near = easeOut((t - 0.25) / 0.5);
+      const size = pyRound(60 + 250 * near);
+      const spot = [320 + Math.floor(Math.random() * 7) - 3, 160 + Math.floor(Math.random() * 7) - 3];
+      const ctx = this.ctx;
+      ctx.save();
+      ctx.globalAlpha = pyRound(230 * (1 - Math.max(0, t - 0.75) / 0.35)) / 255;
+      ctx.drawImage(scaleNearest(this.symbols[SIX], size, size), spot[0] - Math.floor(size / 2), spot[1] - Math.floor(size / 2));
+      ctx.restore();
+    }
+  }
+
+  /** 당첨 뒤에서 돌아가는 빛줄기. 큰 배수일수록 밝다 */
+  _sunburst(t, power) {
+    const level = Math.max(0, 1 - t / 1.2) * Math.min(1, 0.25 + power / 10);
+    if (level <= 0) return;
+    const color = mix(BLACK, [120, 78, 26], level);
+    const [cx, cy] = GRID.center, ctx = this.ctx;
+    const layer = this._buffer("rays", ...SIZE), rays = layer.getContext("2d");
+    rays.fillStyle = "#000";
+    rays.fillRect(0, 0, ...SIZE);
+    for (let i = 0; i < 12; i++) {
+      const a = i * Math.PI / 6 + t * 0.9;
+      this._polygon(color, [[cx, cy], [cx + 420 * Math.cos(a), cy + 420 * Math.sin(a)],
+                            [cx + 420 * Math.cos(a + 0.24), cy + 420 * Math.sin(a + 0.24)]], rays);
+    }
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(layer, 0, 0);
+    ctx.restore();
+  }
+
+  /** 화면 위에서 쏟아지는 코인 */
+  _coinRain(t, count, seed) {
+    const rng = new Rng(seed + 99);
+    for (let n = 0; n < count; n++) {
+      const x = rng.uniform(0, SIZE[0]), start = rng.random() * 0.7, speed = rng.uniform(240, 420), spin = rng.uniform(6, 14);
+      if (t < start) continue;
+      this._coin(x, speed * (t - start) - 10, spin * t);
+    }
+  }
+
+  _coin(x, y, turn) {
+    const width = Math.max(1, pyRound(5 * Math.abs(Math.cos(turn))));
+    this._shape([150, 84, 10], fill => rasterEllipse(fill, x - width, y - 4, width * 2 + 1, 10));
+    this._shape([255, 214, 80], fill => rasterEllipse(fill, x - width, y - 5, width * 2, 9));
+  }
+
+  _coinShower(t, count, seed, origin = GRID.center) {
+    const rng = new Rng(seed);
+    for (let n = 0; n < count; n++) {
+      const start = rng.random() * 0.35;
+      const x = origin[0] + rng.uniform(-40, 40), speed = rng.uniform(-150, 150);
+      const lift = rng.uniform(90, 230), spin = rng.uniform(6, 14);
+      const age = t - start;
+      if (age < 0) continue;
+      this._coin(x + speed * age, origin[1] - lift * age + 260 * age * age, spin * age);
+    }
+  }
+
+  _attract(app) {
+    const word = this._words(app);
+    this._shade(this._big ? 150 : 120, GRID);
+    const buzz = Math.sin(app.clock * 1.7) + Math.sin(app.clock * 4.1) < 1.6 ? 1 : 0.45;
+    this._text(app.options.get("title"), mix(BLACK, [255, 70, 44], buzz), [GRID.centerx, GRID.y + 32],
+               { size: 16, zoom: 3, bold: true, fit: GRID.w - 8, shadow: mix(BLACK, [120, 10, 10], buzz) });
+    BETS.forEach((bet, i) => {
+      const box = BET_BOXES[i], chosen = i === app.betIndex;
+      this._shape(chosen ? [120, 20, 12] : [24, 14, 14], fill => rasterRoundRect(fill, box, 0, 4));
+      this._outline(chosen ? AMBER : [96, 60, 44], box, chosen ? 2 : 1, 4);
+      this._text(`${TEXTS.BET_LABEL} ${bet.coins}`, chosen ? WHITE : DIM, box.center, { fit: box.w - 6, grow: false });
+    });
+    const center = GRID.centerx;
+    this._text(word("INTRO_1", { 시작코인: app.bet.coins, 최고코인: CFG.MAX_COINS }), AMBER, [center, GRID.y + 100],
+               { shadow: BLACK, fit: GRID.w - 4 });
+    this._text(word("INTRO_2", { 확률: pct(app.bet.risk), 증가: pct(app.bet.step) }), WHITE, [center, GRID.y + 118],
+               { shadow: BLACK, fit: GRID.w - 4 });
+    this._text(word("INTRO_3"), RED, [center, GRID.y + 136], { shadow: BLACK, fit: GRID.w - 4 });
+    this._text(TEXTS.MENU_BUTTON, [110, 92, 80], MENU_BUTTON.center, { shadow: BLACK });
+  }
+
+  _prize(app) {
+    const record = app.lastRecord;
+    const won = record.tier !== NO_TIER;
+    this._shade(110, GRID);
+    if (won) {
+      this._add(this.winGlow, GRID.center, 0.45 + 0.1 * Math.sin(app.clock * 4));
+      if (app.time < 2.5) {
+        this._coinShower(app.time, 46, record.number);
+        if (this._flashy) this._coinRain(app.time, 90, record.number);
+      }
+    }
+    const pop = 1 + 1.2 * Math.max(0, 1 - app.time / 0.2);
+    this._text(won ? record.tier : this._words(app)("RESULT_NO_TIER"), won ? AMBER : WHITE, [GRID.centerx, GRID.y + 50],
+               { size: 16, zoom: pyRound((won ? 4 : 3) * pop * 4) / 4, bold: true, shadow: won ? [130, 14, 30] : BLACK,
+                 fit: SIZE[0] - 40 });
+    this._text(fill(TEXTS.RESULT_COINS, { 코인: record.coins }), WHITE, [GRID.centerx, GRID.y + 112],
+               { size: 16, zoom: 2, bold: true, shadow: BLACK, fit: GRID.w - 8 });
+  }
+
+  _gameOver(app) {
+    const t = app.time;
+    this._multiply([150, 44, 40]);
+    this._shade(pyRound(200 * Math.min(1, t * 4)), new Rect(0, 108, SIZE[0], 100));
+    const shake = pyRound(6 * Math.max(0, 1 - t / 0.5));
+    const x = 320 + (shake ? Math.floor(Math.random() * (shake * 2 + 1)) - shake : 0);
+    this._text(TEXTS.GAME_OVER, RED, [x, 148], { size: 16, zoom: 4, bold: true, shadow: [60, 0, 0], fit: SIZE[0] - 40 });
+    this._text(this._words(app)("GAME_OVER_REASON"), WHITE, [320, 192], { size: 16, bold: true, shadow: BLACK, fit: SIZE[0] - 40 });
+    // 안내와 버튼은 어두워지지 않게 다시 그린다
+    this._box([6, 5, 6], MESSAGE_BOX.x, MESSAGE_BOX.y, MESSAGE_BOX.w, MESSAGE_BOX.h);
+    this._message(app);
+    this._buttons(app);
+  }
+
+  // ================================================================ 확률판
+  _odds(app) {
+    if (this._slide < 0.01) return;
+    const panel = this.panelPen, w = ODDS_PANEL.w;
+    panel.clearRect(0, 0, this.panel.width, this.panel.height);
+    panel.drawImage(this.board, 0, 0);
+    const text = (value, color, pos, anchor = "midleft", options = {}) =>
+      this._text(value, color, pos, { anchor, target: panel, grow: false, ...options });
+
+    text(TEXTS.ODDS_TITLE, AMBER, [14, 19], "midleft", { size: 16, bold: true, fit: 70 });
+    text(TEXTS.ODDS_CLOSE, DIM, [w - 12, 19], "midright", { fit: 70 });
+    text(TEXTS.ODDS_SYMBOLS, ORANGE, [14, 40], "midleft", { fit: w - 26 });
+    symbolOdds().forEach((chance, i) => {
+      const x = 14 + (i % 2) * 74, y = 59 + Math.floor(i / 2) * 20;
+      const icon = this.small[i];
+      panel.drawImage(icon, x + 9 - Math.floor(icon.width / 2), y - Math.floor(icon.height / 2));
+      text(percent(chance), WHITE, [x + 24, y]);
+    });
+
+    let y = 140;
+    text(TEXTS.ODDS_SHAPES, ORANGE, [14, y], "midleft", { fit: w - 26 });
+    const chances = app.estimate.shapeOdds();
+    const names = { ...TEXTS.SHAPES, [COMBO]: TEXTS.ODDS_COMBO, [MISS]: TEXTS.ODDS_MISS };
+    for (const kind of [...Object.keys(CFG.MULTIPLIERS), JACKPOT, COMBO, MISS]) {
+      y += 13;
+      const color = kind === MISS ? DIM : kind === COMBO ? AMBER : WHITE;
+      text(names[kind], color, [14, y], "midleft", { fit: w - 70 });
+      text(percent(chances[kind]), color, [w - 14, y], "midright");
+    }
+    this._riskChart(app, panel, text);
+    const x = ODDS_PANEL.x + pyRound((1 - this._slide) * (w + 8));
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, ODDS_PANEL.right + 2, SIZE[1]);
+    ctx.clip();
+    this._shade(pyRound(120 * this._slide), new Rect(x - 3, ODDS_PANEL.y + 4, w + 6, ODDS_PANEL.h));
+    ctx.drawImage(this.panel, x, ODDS_PANEL.y);
+    ctx.restore();
+  }
+
+  /** 몇 번째에 666이 얼마나 나오는지. 다음 차례를 밝게 표시 */
+  _riskChart(app, panel, text) {
+    const risks = (app.game ? app.game.bet : app.bet).riskTable();
+    const top = Math.max(...risks);
+    let current = null;
+    if (app.game && [DECIDE, SPIN, REVEAL].includes(app.state)) current = app.game.spins + (app.state === DECIDE ? 0 : -1);
+    const w = this.panel.width;
+    text(TEXTS.ODDS_SIX, ORANGE, [14, 270], "midleft", { fit: 94 });
+    if (current !== null && current < risks.length) text(pct(risks[current]), RED, [w - 14, 270], "midright", { size: 16, bold: true });
+    else text(fill(TEXTS.ODDS_SIX_MAX, { 확률: pct(top) }), RED, [w - 14, 270], "midright", { fit: 46 });
+    const base = 320, width = 140 / risks.length;
+    risks.forEach((risk, i) => {
+      const height = Math.max(2, pyRound(36 * risk / Math.max(top, 0.01)));
+      let color = risk === 0 ? GREEN : mix([220, 120, 40], RED, risk / top);
+      if (current !== null && i !== current) color = mix(BLACK, color, 0.45);
+      const left = 14 + pyRound(i * width), barWidth = pyRound(width) - 2;
+      this._box(color, left, base - height, barWidth, height, panel);
+      if ([1, Math.floor(risks.length / 2), risks.length].includes(i + 1)) {
+        text(String(i + 1), DIM, [left + Math.floor(barWidth / 2), base + 8], "center");
+      }
+    });
+  }
+
+  // ================================================================ 설정 화면
+  /** 아래쪽 안내와 버튼은 가리지 않아서 말투가 바뀌는 것을 바로 볼 수 있다 */
+  _menu(app) {
+    const big = this._big;
+    this._big = false;                       // 설정 화면 자체는 늘 같은 크기
+    const box = MENU_PANEL, rows = MENU_ROWS, page = PAGES[app.menuPage];
+    this._shade(238, box, [12, 9, 14]);
+    this._outline(AMBER, box);
+    this._text(`${page.title}  ${app.menuPage + 1}/${PAGES.length}`, AMBER, [box.x + 14, box.y + 16],
+               { anchor: "midleft", size: 16, bold: true, fit: 150 });
+    this._text(LEVER_TEXT[app.lever.status], app.lever.connected ? PHOSPHOR : DIM, [box.right - 14, box.y + 16],
+               { anchor: "midright", fit: 160 });
+    const lines = page.reset ? [...app.menuRows, null] : app.menuRows;
+    lines.forEach((row, i) => {
+      const y = Math.floor(rows.y + MENU_STEP * (i + 0.5)), chosen = i === app.menuRow;
+      if (chosen) this._box([70, 34, 18], rows.x, y - 8, rows.w, 16);
+      const color = chosen ? AMBER : WHITE;
+      if (row === null) {
+        this._text(TEXTS.MENU_RESET, color, [rows.x + 8, y], { anchor: "midleft", fit: rows.w - 16 });
+        return;
+      }
+      this._text(row.label, color, [rows.x + 8, y], { anchor: "midleft", fit: MENU_VALUE_X - rows.x - 20 });
+      const middle = Math.floor((MENU_VALUE_X + rows.right - 8) / 2);
+      if (row.action) {
+        const value = app.toolValue(row);
+        const good = row.action === "lever" && app.lever.connected;
+        this._text(value, good ? GREEN : color, [middle, y], { fit: rows.right - MENU_VALUE_X - 20 });
+        return;
+      }
+      this._text("◀", color, [MENU_VALUE_X, y], { anchor: "midleft" });
+      this._text("▶", color, [rows.right - 8, y], { anchor: "midright" });
+      const value = app.options.get(row.key);
+      const changed = row.isNumber && value !== row.default;        // 처음 값에서 바꾼 숫자는 색으로 표시
+      this._text(app.options.shown(row.key), value === ON || changed ? GREEN : color, [middle, y],
+                 { fit: rows.right - MENU_VALUE_X - 44 });
+    });
+    if (page.returns) this._returns(app, rows.bottom - MENU_STEP / 2);
+    this._text(TEXTS.MENU_HELP, DIM, [box.centerx, box.bottom - 10], { fit: box.w - 20 });
+    this._big = big;
+  }
+
+  /** 지금 확률로 손님이 평균 몇 배를 가져가는지. 초록이면 적당하고 붉으면 칩이 빨리 나간다 */
+  _returns(app, y) {
+    const rows = MENU_ROWS, ready = app.estimate.isReady;
+    this._text(ready ? TEXTS.MENU_RETURN : TEXTS.MENU_COUNTING, DIM, [rows.x + 8, y - MENU_STEP], { anchor: "midleft", fit: rows.w - 16 });
+    const width = rows.w / BETS.length;
+    BETS.forEach((bet, i) => {
+      const value = app.estimate.bestReturn(bet);
+      const color = !ready ? DIM : value < 1 ? BLUE : value < 1.6 ? GREEN : value < 2.5 ? AMBER : RED;
+      this._text(fill(TEXTS.MENU_RETURN_BET, { 배팅: bet.coins, 평균: pyFixed(value, 2) }), color,
+                 [rows.x + (i + 0.5) * width, y], { fit: width - 6 });
+    });
+  }
+
+  // ================================================================ 운영자 기록, 마무리
+  _stats(app) {
+    const { played, tiers, best } = app.records.stats();
+    const names = [...CFG.REWARD_TIERS].reverse().map(([, name]) => name).concat([NO_TIER]);
+    const box = new Rect(490, 6, 144, 82 + 16 * names.length);
+    this._box([10, 9, 12], box.x, box.y, box.w, box.h);
+    this._outline(AMBER, box);
+    this._text(TEXTS.STATS_TITLE, AMBER, [box.x + 8, box.y + 12], { anchor: "midleft", fit: box.w - 14 });
+    this._text(fill(TEXTS.STATS_SUMMARY, { 판수: played, 코인: best }), WHITE, [box.x + 8, box.y + 29], { anchor: "midleft", fit: box.w - 14 });
+    const [taken, given] = app.records.chips();
+    this._text(fill(TEXTS.STATS_CHIPS, { 받은: taken, 준: given }), AMBER, [box.x + 8, box.y + 45], { anchor: "midleft", fit: box.w - 14 });
+    names.forEach((name, i) => {
+      const y = box.y + 64 + i * 16;
+      this._text(name, WHITE, [box.x + 8, y], { anchor: "midleft" });
+      this._text(fill(TEXTS.STATS_COUNT, { 명: tiers[name] || 0 }), WHITE, [box.right - 8, y], { anchor: "midright" });
+    });
+    this._text(WEB.STATS_SAVE, DIM, [box.x + 8, box.bottom - 10], { anchor: "midleft", fit: box.w - 14 });
+  }
+
+  /** 밝은 곳이나 프로젝터에서도 보이게 어두운 부분을 끌어올린다 */
+  _brighten() {
+    const extra = this._buffer("bright", ...SIZE), e = extra.getContext("2d");
+    e.globalCompositeOperation = "copy";
+    e.drawImage(this.canvas, 0, 0);
+    e.globalCompositeOperation = "multiply";
+    e.fillStyle = css([115, 115, 115]);
+    e.fillRect(0, 0, ...SIZE);
+    e.globalCompositeOperation = "lighter";
+    e.fillStyle = css([20, 15, 14]);
+    e.fillRect(0, 0, ...SIZE);
+    e.globalCompositeOperation = "source-over";
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.drawImage(extra, 0, 0);
+    ctx.restore();
+  }
+
+  /** 낡은 화면의 지글거림 */
+  _film(app) {
+    const tick = new Rng(Math.floor(app.clock * 18));
+    const ox = tick.randrange(256), oy = tick.randrange(256), ctx = this.ctx;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    for (let x = -ox; x < SIZE[0]; x += 256) {
+      for (let y = -oy; y < SIZE[1]; y += 256) ctx.drawImage(this.grain, x, y);
+    }
+    ctx.restore();
+  }
+
+  _present(app, screen) {
+    const windowSize = [screen.width, screen.height];
+    let [scale, left, top] = Painter.fit(windowSize);
+    const shake = force => [Math.random() * 2 * force - force, Math.random() * 2 * force - force];
+    if (app.state === REVEAL && app.result.isSix) {                  // 666 충격
+      const [dx, dy] = shake(7 * Math.max(0, 1 - app.time / 0.9) * scale);
+      left += dx;
+      top += dy;
+    } else if (app.state === REVEAL && app.popped && app.popAge < 0.18) {       // 터질 때마다 쿵
+      const force = Math.min(5, 1.2 + 0.8 * app.popped) * (1 - app.popAge / 0.18) * scale;
+      top += Math.floor(app.popAge * 40) % 2 ? force : -force;
+    } else if (this._scary && (app.state === SPIN || app.state === DECIDE)) {   // 위험할수록 화면이 떨린다
+      const [dx, dy] = shake(1.6 * Math.max(0, this._mood - 0.3) * scale);
+      left += dx;
+      top += dy;
+    }
+    const w = Math.round(SIZE[0] * scale), h = Math.round(SIZE[1] * scale);
+    const out = screen.getContext("2d");
+    out.setTransform(1, 0, 0, 1, 0, 0);
+    out.globalCompositeOperation = "source-over";
+    out.globalAlpha = 1;
+    out.fillStyle = "#000";
+    out.fillRect(0, 0, screen.width, screen.height);
+    if (Math.abs(scale - Math.round(scale)) > 0.01) {
+      // 딱 떨어지지 않는 크기에서는 픽셀이 울퉁불퉁해지지 않게 크게 늘린 뒤 줄인다
+      const whole = Math.ceil(scale);
+      const big = this._buffer("big", SIZE[0] * whole, SIZE[1] * whole);
+      const b = big.getContext("2d");
+      b.imageSmoothingEnabled = false;
+      b.drawImage(this.canvas, 0, 0, big.width, big.height);
+      out.imageSmoothingEnabled = true;
+      out.imageSmoothingQuality = "high";
+      out.drawImage(big, Math.round(left), Math.round(top), w, h);
+    } else {
+      out.imageSmoothingEnabled = false;
+      out.drawImage(this.canvas, Math.round(left), Math.round(top), w, h);
+    }
+  }
+}
+
+// ================================================================ 키보드, 마우스, 터치 (controls/keyboard.py)
+const KEYS = {
+  Space: A.PULL, Enter: A.STOP, NumpadEnter: A.STOP, Tab: A.ODDS, F1: A.STATS, F4: A.STATS, F2: A.MENU,
+  ArrowUp: A.UP, ArrowDown: A.DOWN, ArrowLeft: A.LEFT, ArrowRight: A.RIGHT, Escape: A.CLOSE,
+  F11: A.FULLSCREEN, F12: A.RESET, F9: A.RESET,
+};
+
+/** 파일을 내려받게 한다 */
+function download(name, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function toggleFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+}
+
+async function loadImages(sources) {
+  const entries = await Promise.all(Object.entries(sources).map(async ([name, source]) => {
+    const image = new Image();
+    image.src = source;
+    await image.decode();
+    return [name, image];
+  }));
+  return Object.fromEntries(entries);
+}
+
+async function start() {
+  const screen = document.getElementById("screen");
+  const notice = document.getElementById("notice");
+  let storage = null;
+  try { storage = window.localStorage; } catch (error) { storage = null; }
+  const store = new Store(storage);
+  const images = await loadImages(window.SLOT_IMAGES);
+  const options = new Options(store);
+  const lever = new WebLever(typeof navigator !== "undefined" && "serial" in navigator ? navigator.serial : null);
+  const sounds = new Sounds(window.SLOT_SOUNDS);
+  const app = new App({ options, records: new RecordBook(store), lever, download, sounds });
+  const painter = new Painter(images);
+  window.slotMachine = { app, painter };      // 문제를 살펴볼 때 개발자 도구에서 쓴다
+  lever.start();
+  notice.remove();
+
+  const held = new Set();
+  const heldArrow = () => (held.has("ArrowLeft") ? A.LEFT : held.has("ArrowRight") ? A.RIGHT : null);
+  window.addEventListener("keydown", event => {
+    sounds.wake();                          // 브라우저는 키를 누르거나 클릭한 뒤에야 소리를 낸다
+    if (event.ctrlKey && event.code === "KeyS") {
+      event.preventDefault();
+      if (!event.repeat) app.handle(A.SAVE);
+      return;
+    }
+    if (event.ctrlKey || event.altKey || event.metaKey) return;     // 브라우저 단축키는 그대로 둔다
+    const action = KEYS[event.code];
+    if (!action) return;
+    event.preventDefault();
+    if (event.code === "ArrowLeft" || event.code === "ArrowRight") held.add(event.code);
+    if (event.repeat) return;               // 누르고 있어도 한 번만 (숫자 설정은 hold가 처리)
+    if (action === A.FULLSCREEN) toggleFullscreen();
+    else app.handle(action);
+  });
+  window.addEventListener("keyup", event => held.delete(event.code));
+  window.addEventListener("blur", () => held.clear());
+
+  const devicePoint = event => [event.clientX * (window.devicePixelRatio || 1), event.clientY * (window.devicePixelRatio || 1)];
+  screen.addEventListener("pointerdown", event => {
+    sounds.wake();
+    if (event.button !== 0) return;
+    event.preventDefault();
+    screen.focus();
+    const pos = devicePoint(event), size = [screen.width, screen.height];
+    if (app.menuOpen) {
+      app.clickMenu(...painter.menuAt(app, pos, size));
+      return;
+    }
+    const bet = painter.betAt(app, pos, size);
+    if (bet !== null) {
+      app.chooseBet(bet);
+      return;
+    }
+    const action = painter.buttonAt(app, pos, size);
+    if (action) app.handle(action);
+  });
+  screen.addEventListener("contextmenu", event => event.preventDefault());
+
+  let last = null, title = null;
+  const frame = now => {
+    requestAnimationFrame(frame);
+    try {
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.max(1, Math.round(window.innerWidth * dpr)), h = Math.max(1, Math.round(window.innerHeight * dpr));
+      if (screen.width !== w || screen.height !== h) {
+        screen.width = w;
+        screen.height = h;
+      }
+      // 창을 끌거나 잠깐 멈췄을 때 시간이 건너뛰지 않게 제한
+      const dt = last === null ? 0 : Math.min((now - last) / 1000, 0.1);
+      last = now;
+      if (title !== app.options.get("title")) {
+        title = app.options.get("title");
+        document.title = title || "슬롯머신";
+      }
+      app.hold(heldArrow(), dt);
+      app.update(dt);
+      painter.draw(app, screen);
+    } catch (error) {
+      console.error(error);
+    }
+  };
+  requestAnimationFrame(frame);
+  screen.focus();
+}
+
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  window.addEventListener("load", () => {
+    start().catch(error => {
+      console.error(error);
+      const notice = document.getElementById("notice");
+      if (notice) notice.textContent = fill(WEB.LOAD_FAILED, { 오류: String(error && error.message || error) });
+    });
+  });
+}
+</script>
+
+<script id="images">
+// assets/images 의 그림 (python -m tools.build_web 이 채움)
+window.SLOT_IMAGES = /*@IMAGES@*/null;
+</script>
+
+<script id="sounds">
+// assets/sounds 의 효과음 (python -m tools.build_web 이 채움. 파일이 없으면 비어 있다)
+window.SLOT_SOUNDS = /*@SOUNDS@*/null;
+</script>
+</body>
+</html>
