@@ -1,0 +1,7 @@
+# 운영 기록과 이 컴퓨터의 설정은 올리지 않는다
+records/
+options.json
+
+__pycache__/
+*.pyc
+.claude/
